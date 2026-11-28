@@ -1,4 +1,4 @@
-> **ain-soph fork (`serving` branch, based on upstream `main` 73d4f41, v0.2.20 + 14).** What differs from upstream:
+> **ain-soph fork (`serving` branch, based on upstream `v0.2.23`, 4560d0379).** What differs from upstream:
 >
 > | Change | Why | Enable / default | Effect (M5 Ultra) |
 > |---|---|---|---|

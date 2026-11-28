@@ -122,7 +122,7 @@ struct InkMetalRunner {
     bool kv_is_fp8 = false;
     bool draft_user_on = false;   // --draft on / STRATA_INK_DRAFTER=dflash2: asked for by name (never vetoed, never cut to plain steps)
     std::vector<uint8_t> df2_slot_off;   // per slot: the prompt is long, the drafter is not fed (hint_prompt_len)
-    bool df2_hw_ok = false;              // the real card is an Apple M5 Max (the only card DFlash 2 is measured on)
+    bool df2_hw_ok = false;              // the real card is an Apple M5 Max / M5 Ultra (M5MaxCfg::hardware_matches)
     bool draft_hybrid = false;    // the model does not fit in memory with room to spare (paged): a draft step costs extra page reads
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
@@ -990,11 +990,11 @@ struct InkMetalRunner {
         if (want_df2 && lib_dflash2 >= 0) {
             std::string df2_path = strata::ink::df2_resolve_path(mod->path);
             if (!df2_path.empty()) {
-                // Where DFlash 2 may load (0.2.23): the 16 KiB-aligned SQ-20 pack on an Apple M5 Max, and not in the exact mode (exact + drafter changed greedy tokens on 8K / 16K documents).
+                // Where DFlash 2 may load (0.2.23 + M5 Ultra whitelist): the 16 KiB-aligned SQ-20 pack on an Apple M5 Max / M5 Ultra, and not in the exact mode (exact + drafter changed greedy tokens on 8K / 16K documents).
                 // On the older SQ-20 pack it accepted no draft at all (measured), on other Macs it is not measured. One line, no drafter, whatever --draft says.
                 const char* why = nullptr;
                 if (!mod->page16k) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
-                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max with 64 GiB or more";
+                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max / M5 Ultra with 64 GiB or more";
                 else if (m5.active && m5.exact) why = "is not loaded in the exact mode (it can change greedy tokens on long documents)";
                 if (why) {
                     fprintf(stderr, "[ink_metal] DFlash 2 %s; decoding without a drafter.\n", why);

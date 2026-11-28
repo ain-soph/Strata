@@ -868,10 +868,25 @@ public:
         (void)cx_.pipeline(runner_.lib_codecs, "ink_moe_gu_sk5");
         auto p_gdot = cx_.pipeline(runner_.lib_codecs, "ink_gguf_row_dot_test");
 
-        // 1. Verify non-matching card refusal guard works cleanly
+        // 1. Verify card hardware whitelist & refusal guards work cleanly
         const auto ref_chk = ink_metal::M5MaxCfg::probe("Apple M3 Pro", false, false, 18, 36ull << 30, true, false, true);
         if (!ref_chk.refused || ref_chk.active) {
             err = "metal selfcheck: M5MaxCfg failed to refuse non-matching Apple M3 Pro";
+            return false;
+        }
+        const auto m5max_chk = ink_metal::M5MaxCfg::probe("Apple M5 Max", true, true, 40, 128ull << 30, true, false, true);
+        if (!m5max_chk.active || m5max_chk.refused) {
+            err = "metal selfcheck: M5MaxCfg failed to accept Apple M5 Max";
+            return false;
+        }
+        const auto m5u_chk = ink_metal::M5MaxCfg::probe("Apple M5 Ultra", true, true, 64, 96ull << 30, true, false, true);
+        if (!m5u_chk.active || m5u_chk.refused) {
+            err = "metal selfcheck: M5MaxCfg failed to accept Apple M5 Ultra";
+            return false;
+        }
+        const auto m5u_lowmem = ink_metal::M5MaxCfg::probe("Apple M5 Ultra", true, true, 64, 32ull << 30, true, false, true);
+        if (!m5u_lowmem.refused || m5u_lowmem.active) {
+            err = "metal selfcheck: M5MaxCfg failed to refuse low-memory Apple M5 Ultra";
             return false;
         }
 

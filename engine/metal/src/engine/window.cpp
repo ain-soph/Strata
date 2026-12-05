@@ -2240,10 +2240,16 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
             if (kt == Tn && head && ++seen == 20 && !stream_) kprof(c.ds, Tn);
-            static const int st = std::getenv("STRATA_METAL_STEPPROF") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF")) : 0;
-            static int seen2 = 0;
+            // STRATA_METAL_STEPPROF=T or a list (1,2,3): each listed window width profiled once, after its st_at-th cached head window
+            static const unsigned st_mask = [] {
+                unsigned m = 0;
+                if (const char* e = std::getenv("STRATA_METAL_STEPPROF"))
+                    for (const char* q = e; *q;) { const int v = std::atoi(q); if (v > 0 && v < 32) m |= 1u << v; while (*q && *q != ',') ++q; if (*q) ++q; }
+                return m;
+            }();
+            static int seen2[32] = {};
             static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
-            if (st == Tn && head && ++seen2 == st_at && !stream_) stepprof(c.ds, Tn);
+            if (Tn > 0 && Tn < 32 && (st_mask >> Tn & 1u) && head && ++seen2[Tn] == st_at && !stream_) stepprof(c.ds, Tn);
 #ifdef STRATA_METAL_DEV_TOOLS
             static const int ns = std::getenv("STRATA_METAL_NANSCAN") ? std::atoi(std::getenv("STRATA_METAL_NANSCAN")) : 0;
             static int seen3 = 0;
@@ -2727,7 +2733,12 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     // per group: time, part (the experts if the group has any, else the dispatch with the most weight bytes, else the first), bytes
     struct Row { double ms = 0, bytes = 0; int groups = 0, disp = 0; };
     std::map<std::string, Row> by;
-    FILE* of = std::getenv("STRATA_METAL_STEPPROF_OUT") ? std::fopen(std::getenv("STRATA_METAL_STEPPROF_OUT"), "w") : nullptr;
+    FILE* of = nullptr;
+    if (const char* op = std::getenv("STRATA_METAL_STEPPROF_OUT")) {   // a list of widths: one file each, <path>.T<n>
+        const char* sl = std::getenv("STRATA_METAL_STEPPROF");
+        const std::string path = sl && std::strchr(sl, ',') ? std::string(op) + ".T" + std::to_string(Tn) : std::string(op);
+        of = std::fopen(path.c_str(), "w");
+    }
     size_t layer_gu = 0, layer_dn = 0;
     for (size_t j = 0; j < m; ++j) {
         const double ms = t[j + 1] - t[j];

@@ -631,6 +631,7 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
+    mtl::Buffer hs16_;   // K6 (STRATA_METAL_KQ_DPREP=gu): the per-16 sums of h moe_gu writes for a K-quant down
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_, rcnt_, dcnt_;
@@ -1125,6 +1126,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); rcnt_ = A(16); dcnt_ = A(DCNT_B); h_ = A(4 * MAXT * TOPK * NFF);
+    hs16_ = A(4 * MAXT * TOPK * NFF / 16);
     dump_rt_ = !stream_ && !sx_on_ && dump_routing_on();   // (the .strata experts route through their own ids_)
     if (stream_ && (!g_dump_routing_path.empty() || std::getenv("STRATA_METAL_DUMP_ROUTING")))
         std::fprintf(stderr, "strata metal: --dump-routing / STRATA_METAL_DUMP_ROUTING: not written when the experts stream from the SSD "
@@ -1900,6 +1902,25 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool use_tg_gu = use_iq_gu && ((tg_.type == ref::IQ2_S && (tg_mode == 1 || tg_mode == 2)) ||
                                              (tg_.type == ref::IQ3_S && (tg_mode == 1 || tg_mode == 3)));
         if (use_iq_gu && !gu_e) { gl = 16; gr = 1; gs = 4; }
+        // K6, STRATA_METAL_KQ_DPREP (opt-in, bitwise): a K-quant down (Q2_K..Q6_K) reads h's prepared slices instead of forming
+        // them per thread and row from the raw h (moe_down_k's XD).  gu[:L,R,S]: moe_gu writes them (MOE_HPREP; a gate/up tile of
+        // whole 16-row blocks, default 32,4,4), the down is moe_downp_ (X<F>);  tg: moe_downs_ forms them once per threadgroup.
+        static const std::string kq_dprep = [] { const char* e = std::getenv("STRATA_METAL_KQ_DPREP"); return std::string(e ? e : ""); }();
+        const bool kq_dn = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
+        int hprep = 0;           // the MOE_HPREP kind (2 / 4) when moe_gu writes the prepared h
+        bool dn_staged = false;  // moe_downs_
+        if (kq_dn && !stream_ && !m16 && !use_iq_gu && !had_gu(l) && !had_dn(l) && !kq_dprep.empty() && kq_dprep != "0") {
+            if (kq_dprep.rfind("gu", 0) == 0) {
+                int o[3] = {32, 4, 4};
+                if (kq_dprep.size() > 3) std::sscanf(kq_dprep.c_str() + 3, "%d,%d,%d", &o[0], &o[1], &o[2]);
+                if (o[0] == 32 && (o[2] * o[1]) % 16 == 0) {
+                    gl = o[0]; gr = o[1]; gs = o[2];
+                    hprep = (td.type == ref::Q4_K || td.type == ref::Q5_K) ? 4 : 2;
+                }
+            } else if (kq_dprep == "tg") {
+                dn_staged = true;
+            }
+        }
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
 
@@ -1973,7 +1994,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Constants ac_dn = ac;
         if (use_iq_dn && iqf16) ac_dn.b(26, true);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac_gu, gun + ak + (use_iq_gu && iqf16 ? "#if16" : ""));
+        if (hprep) ac_gu.i(40, hprep);
+        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac_gu, gun + ak + (use_iq_gu && iqf16 ? "#if16" : "") + (hprep ? "#hp" + std::to_string(hprep) : ""));
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
@@ -1985,6 +2007,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (stream_)
             for (int c = -1; c < 3; ++c)
                 g.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->chunk(c + 1)));
+        if (hprep) {   // buffers 6..9 (the arena's) unused here, 10 the sums
+            for (int k = 0; k < 4; ++k) g.args.push_back(mtl::Arg::B(h_));
+            g.args.push_back(mtl::Arg::B(hs16_));
+        }
         g.tg[0] = 32 * gs;
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
@@ -1999,7 +2025,17 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac_dn, dnn + ak + (use_iq_dn && iqf16 ? "#if16" : ""));
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         // the combine folded into the down (moe_down_comb): the plain resident path with a combine to do
-        dcomb = need_bo && !m16 && !use_iq_dn && !stream_ && !hd && metal_down_comb() && dcomb_type(td.type) &&
+        if (hprep) {
+            const std::string dpn = "moe_downp_" + std::to_string(td.type) + "_" + std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
+            dd.p = P(lib_, dpn, ac_dn, dpn + ak);
+            dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(hs16_)};
+        } else if (dn_staged) {
+            const std::string dsn = "moe_downs_" + std::to_string(td.type) + "_" + std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
+            dd.p = P(lib_, dsn, ac_dn, dsn + ak);
+            dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+            dd.tg_mem = (uint32_t) (4 * 4 * (NFF + NFF / 16));
+        }
+        dcomb = !hprep && !dn_staged && need_bo && !m16 && !use_iq_dn && !stream_ && !hd && metal_down_comb() && dcomb_type(td.type) &&
                 (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4 && ntok <= MAXT && a.gx_dn <= DCNT_N;
         if (dcomb) {
             const std::string dcn = "moe_down_comb_" + std::to_string(td.type) + "_" + std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);

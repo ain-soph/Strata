@@ -261,3 +261,7 @@ target_link_libraries(window_probe PRIVATE strata_metal_kernels strata_metal_hos
 # teacher-forced scoring of token lists on the decode window (the Qwen4 exactness gate: tests/qwen4/q4_drift.py reads its .tf.bin files)
 add_executable(q4_tf_probe probe/q4_tf_probe.cpp)
 target_link_libraries(q4_tf_probe PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+# phase A probes for fused / persistent decode (qwen4-fused): probe/fused_probe.mm, kernels/fused_probe.metal, kernels/hc_persist.metal
+add_executable(fused_probe probe/fused_probe.mm)
+target_link_libraries(fused_probe PRIVATE mtl_rt "-framework Metal" "-framework Foundation")
+target_compile_options(fused_probe PRIVATE -fobjc-arc)

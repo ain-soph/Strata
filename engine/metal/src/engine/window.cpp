@@ -569,6 +569,11 @@ private:
     // share a barrier are inside the numbers.  Also the weight bytes read per part (dense from the tensor table, experts from the routed ids of
     // every layer: the distinct experts) and the GB/s each part reaches.  STRATA_METAL_STEPPROF_OUT=path: one line per group.
     void stepprof(const std::vector<mtl::Dispatch>& ds, int Tn);
+    // STRATA_METAL_FUSEPROF=path with STRATA_METAL_STEPPROF=T (measurement only, qwen4-fused phase A; port of decode-fusion
+    // 0d133595e): the window's dispatch list re-run with a part / one pipeline left out, or with the barriers in front of its
+    // dispatches removed, each variant interleaved with the unchanged list (15 pairs, medians).  Outputs are wrong by design.
+    void fuseprof(const std::vector<mtl::Dispatch>& ds, int Tn, std::map<const mtl::Pipeline*, std::string>& pname,
+                  const std::vector<std::string>& part);
     void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp);
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
@@ -2216,6 +2221,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         }
         info[i] = {part, wb};
     }
+    if (std::getenv("STRATA_METAL_FUSEPROF")) fuseprof(ds, Tn, pname, [&] { std::vector<std::string> v; for (const auto& x : info) v.push_back(x.part); return v; }());
     // barrier groups
     std::vector<size_t> gs;
     for (size_t i = 0; i < n; ++i) if (i == 0 || ds[i].barrier) gs.push_back(i);
@@ -2311,6 +2317,67 @@ Window::~Window() {
 
 // STRATA_METAL_PROFILE=1: the per-window time split.  Printed once: at the window's destruction, or at process exit
 // (the serve loop leaves through exit() without destroying the window)
+void Window::fuseprof(const std::vector<mtl::Dispatch>& ds, int Tn, std::map<const mtl::Pipeline*, std::string>& pname,
+                      const std::vector<std::string>& part) {
+    const size_t n = ds.size();
+    std::vector<std::string> pl(n);
+    for (size_t i = 0; i < n; ++i) pl[i] = pname.count(ds[i].p) ? pname[ds[i].p] : "?";
+    auto starts = [&](size_t i, const char* pre) { return pl[i].rfind(pre, 0) == 0; };
+    // keep(i): the dispatch stays; bar(i): it keeps its barrier.  A dropped dispatch's barrier moves to the next one kept.
+    auto variant = [&](const std::function<bool(size_t)>& keep, const std::function<bool(size_t)>& bar) {
+        std::vector<mtl::Dispatch> v;
+        bool carry = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (!keep(i)) { carry = carry || ds[i].barrier; continue; }
+            mtl::Dispatch d = ds[i];
+            d.barrier = ((ds[i].barrier || carry) && bar(i)) || d.indirect != nullptr;
+            carry = false;
+            v.push_back(std::move(d));
+        }
+        return v;
+    };
+    for (int i = 0; i < 40; ++i) cx_->run_graph(ds);   // clocks up
+    struct Res { std::string kind, what; size_t disp = 0, bars = 0; double base = 0, ms = 0; };
+    std::vector<Res> res;
+    auto bars = [](const std::vector<mtl::Dispatch>& v) { size_t b = 0; for (size_t i = 1; i < v.size(); ++i) b += v[i].barrier; return b; };
+    const size_t base_bars = bars(ds);
+    auto run = [&](const std::string& kind, const std::string& what, const std::vector<mtl::Dispatch>& v) {
+        std::vector<double> a, b;
+        for (int r = 0; r < 15; ++r) { a.push_back(1000.0 * cx_->run_graph(ds)); b.push_back(1000.0 * cx_->run_graph(v)); }
+        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+        res.push_back({kind, what, n - v.size(), base_bars - bars(v), a[7], b[7]});
+    };
+    auto all = [](size_t) { return true; };
+    run("none", "all barriers removed", variant(all, [](size_t i) { return i == 0; }));
+    run("fuse", "hc: gr_down + gr_up join gr_norm2's group", variant(all, [&](size_t i) { return !(starts(i, "gr_down") || starts(i, "gr_up")); }));
+    run("fuse", "router: moe_route joins the router gemv's group", variant(all, [&](size_t i) { return !starts(i, "moe_route"); }));
+    run("fuse", "experts: moe_down joins moe_gu's group", variant(all, [&](size_t i) { return !starts(i, "moe_down"); }));
+    run("fuse", "hc + router + experts above together", variant(all, [&](size_t i) {
+        return !(starts(i, "gr_down") || starts(i, "gr_up") || starts(i, "moe_route") || starts(i, "moe_down")); }));
+    std::set<std::string> parts(part.begin(), part.end()), pipes(pl.begin(), pl.end());
+    for (const auto& q : parts) {
+        run("drop part", q, variant([&](size_t i) { return part[i] != q; }, all));
+        run("nobar part", q, variant(all, [&](size_t i) { return part[i] != q; }));
+    }
+    for (const auto& q : pipes) {
+        run("drop pipe", q, variant([&](size_t i) { return pl[i] != q; }, all));
+        run("nobar pipe", q, variant(all, [&](size_t i) { return pl[i] != q; }));
+    }
+    std::fprintf(stderr, "strata metal fuseprof: window T%d, %zu dispatches, %zu barriers; variant time vs the unchanged list (15 interleaved pairs, medians)\n",
+                 Tn, n, base_bars);
+    FILE* of = std::fopen(std::getenv("STRATA_METAL_FUSEPROF"), "w");
+    if (of) std::fprintf(of, "kind\twhat\tdispatches_removed\tbarriers_removed\tbase_ms\tvariant_ms\tsaved_ms\tsaved_pct\n");
+    for (const auto& r : res) {
+        const double sv = r.base - r.ms;
+        if (of) std::fprintf(of, "%s\t%s\t%zu\t%zu\t%.4f\t%.4f\t%.4f\t%.2f\n", r.kind.c_str(), r.what.c_str(), r.disp, r.bars, r.base, r.ms, sv, 100.0 * sv / r.base);
+        if (r.kind == "none" || r.kind == "fuse" || r.kind.find("part") != std::string::npos)
+            std::fprintf(stderr, "strata metal fuseprof: %-10s %-46s -%4zu disp -%4zu bars  %7.3f -> %7.3f ms  saves %6.3f ms (%5.1f%%)\n",
+                         r.kind.c_str(), r.what.c_str(), r.disp, r.bars, r.base, r.ms, sv, 100.0 * sv / r.base);
+    }
+    if (of) std::fclose(of);
+    std::fflush(stderr);
+}
+
 void Window::print_prof(bool periodic) {
     if ((prof_printed_ && !periodic) || std::getenv("STRATA_METAL_PROFILE") == nullptr) return;
     prof_printed_ = !periodic;
@@ -3251,6 +3318,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     int n = 0;
     int32_t tok = tokens[a];
     if (chain_ && max_steps > 0) {
+        const double wE = now_ms();
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
         if (a > 0) mtp_encode(ds, R_, 0, a, tokens, p, false);
@@ -3260,7 +3328,21 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
             mtp_encode(ds, mR_, 0, 1, nullptr, p + a + j, true, 0, j);
             mtp_pick(ds, j, j + 1 < max_steps);
         }
-        cx_->run_graph(ds);
+        {
+            // STRATA_METAL_DRAFTPROF=1 (measurement, qwen4-fused phase A): the chained draft round's GPU time vs its wall time
+            static const bool dprof = std::getenv("STRATA_METAL_DRAFTPROF") != nullptr;
+            static double d_gpu = 0, d_wall = 0, d_enc = 0;
+            static long d_n = 0, d_steps = 0, d_disp = 0;
+            const double w0 = now_ms();
+            const double g = cx_->run_graph(ds);
+            if (dprof) {
+                d_gpu += 1000.0 * g; d_wall += now_ms() - w0; d_n += 1; d_steps += max_steps; d_disp += (long) ds.size();
+                d_enc += w0 - wE;
+                if (d_n % 100 == 0)
+                    std::fprintf(stderr, "strata metal draftprof: %ld rounds, %.2f steps/round, %.1f dispatches/round: encode %.3f ms, GPU %.3f ms, run_graph wall %.3f ms per round\n",
+                                 d_n, (double) d_steps / d_n, (double) d_disp / d_n, d_enc / d_n, d_gpu / d_n, d_wall / d_n);
+            }
+        }
         for (int j = 0; j < max_steps; ++j) {
             const float pj = dprob_.as<float>()[j];
             drafts[j] = dout_.as<int32_t>()[j];

@@ -273,6 +273,19 @@ int metal_down_comb_mode() {
     return mode;
 }
 bool metal_down_comb() { return metal_down_comb_mode() != 0; }
+// K5, STRATA_METAL_HC_FOLD (opt-in, bitwise; default 0): the hyper-connection read without its norm dispatch.
+//   a: the producer of bo (the mixer's output GEMV gemvh_*, moe_combine_hcf, moe_down_comb_hcf; hcf.metal) applies bo to R and the
+//      last of its threadgroups forms xn (one dispatch and one barrier less a read); gr_read then skips gr_norm2.
+//   b: gr_downn recomputes the RMS in every threadgroup and forms xn in registers (upstream CUDA q4_hc k_hc_nd), gr_upn forms it
+//      again for its outputs and writes R'; xn is never written.
+int metal_hc_fold() {
+    static const int m = [] {
+        const char* e = std::getenv("STRATA_METAL_HC_FOLD");
+        const std::string v = e ? e : "";
+        return v == "a" ? 1 : v == "b" ? 2 : 0;
+    }();
+    return m;
+}
 bool dcomb_type(int t) {
     if (t == ref::IQ4_NL) return true;
     return metal_down_comb_mode() == 2 && (t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
@@ -631,6 +644,14 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
+    mtl::Buffer hcnt_, rsb_;   // K5: hcf's last-arrival counter (a); the read's rs per (token, stream) (b)
+    bool hcf_done_ = false;   // K5 a: the last producer applied bo to R and formed xn: the next read skips its norm
+    std::string hcf_next_;    // K5 a: set before the mixer's output GEMV: the read it feeds ("blk.L.hc_ffn")
+    bool hcf_ok() const { return metal_hc_fold() == 1 && dec_opt_ok() && !taps_on_ && !f16_enc_; }
+    // layer l's MoE combine feeds a read that applies it (the next layer's attention read, or the output read): not layer 0 with the
+    // PLE (its write is applied by run()'s PLE norm), not a combine folded into the next read (comb_fused)
+    bool hcf_comb_next(int l) const { return !(l == 0 && ple_on_) && !comb_fused(l); }
+    std::string hcf_comb_pre(int l) const { return l + 1 < G_NL ? "blk." + std::to_string(l + 1) + ".hc_attn" : std::string("output_hc"); }
     mtl::Buffer hs16_;   // K6 (STRATA_METAL_KQ_DPREP=gu): the per-16 sums of h moe_gu writes for a K-quant down
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
@@ -1110,7 +1131,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_)));
+        {
+            MslLib L = lib_core(metal_f16(), kq_down_prelude(f_));
+            if (metal_hc_fold() == 1) L.files.push_back("hcf.metal");   // K5 a: the producers with the norm folded in
+            lib_ = cc(L);
+        }
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
@@ -1127,6 +1152,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); rcnt_ = A(16); dcnt_ = A(DCNT_B); h_ = A(4 * MAXT * TOPK * NFF);
     hs16_ = A(4 * MAXT * TOPK * NFF / 16);
+    hcnt_ = A(256); rsb_ = A(4 * MAXT * HC);
     dump_rt_ = !stream_ && !sx_on_ && dump_routing_on();   // (the .strata experts route through their own ids_)
     if (stream_ && (!g_dump_routing_path.empty() || std::getenv("STRATA_METAL_DUMP_ROUTING")))
         std::fprintf(stderr, "strata metal: --dump-routing / STRATA_METAL_DUMP_ROUTING: not written when the experts stream from the SSD "
@@ -1421,8 +1447,13 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     }
     const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
     const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
-    const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(L) + "_" +
-                           std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
+    // K5 a: the mixer's output GEMV applies bo to R and its last threadgroup forms xn for the read hcf_next_ names
+    const bool hcf = !hcf_next_.empty() && !f16 && wb == nullptr && y_off == 0 && (ty == ref::Q8_0 || ty == ref::BF16 || ty == ref::F32) &&
+                     ((L == 32 && ((Rr == 1 && S == 8 && K == 2) || (Rr == 2 && S == 4 && K == 2) || (S == 4 && K == 1))) ||
+                      ((L == 16 || L == 8) && S == 4 && K == 1 && Rr <= 2));
+    std::string fn = std::string(hcf ? "gemvh_" : f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(L) + "_" +
+                     std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
+    if (hcf && L == 32 && Rr == 1 && S == 8 && K == 2) fn = "gemvh_" + std::to_string(ty);   // (hcf.metal's original instantiation)
     const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
     GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ntok, (uint32_t) ref::row_bytes(t.type, n_in), (uint32_t) n_in,
                (uint32_t) y_stride};
@@ -1431,6 +1462,17 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset),
               f16 ? mtl::Arg::B(x.b, x.x16_bytes() + (size_t) k16 * 2 * MAXT * n_in) : mtl::Arg::B(x.b, x.plane_bytes() * xkind(ty)),
               mtl::Arg::B(x.b, x.plane_bytes() * 4), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
+    if (hcf) {
+        struct HcfArgs { uint32_t n_embd, hc; float eps; uint32_t pad; } ha{(uint32_t) N, (uint32_t) HC, eps_, 0u};
+        d.args.push_back(mtl::Arg::B(R_));
+        d.args.push_back(mtl::Arg::B(inj_[cur_inj_]));
+        d.args.push_back(mtl::Arg::B(W_, T(hcf_next_ + "_norm.weight").offset));
+        d.args.push_back(mtl::Arg::B(xn_));
+        d.args.push_back(mtl::Arg::B(hcnt_));
+        d.args.push_back(mtl::Arg::V(ha));
+        hcf_done_ = true;
+    }
+    hcf_next_.clear();
     const int rpt = (S / K) * (32 / L) * Rr;
     d.grid[0] = (n_out + rpt - 1) / rpt;
     d.tg[0] = S * 32;
@@ -1468,8 +1510,16 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const gguf::Tensor& tup = T(pre + "_up.weight");
     const gguf::Tensor& tin = final_ ? tdn : T(pre + "_inject.weight");
     GrArgs a{N, HC, LR, (uint32_t) ntok, apply ? 1u : 0u, eps_};
+    // K5: a (the producer formed xn: no norm here), b (gr_downn / gr_upn form xn themselves)
+    const bool fold_a = hcf_done_;
+    if (fold_a && !apply) { std::fprintf(stderr, "strata metal: HC fold a: a folded producer before a read that applies nothing (%s)\n", pre.c_str()); std::exit(3); }
+    hcf_done_ = false;
+    static const bool hcld_ = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";
+    const bool fold_b = !fold_a && metal_hc_fold() == 2 && dec_opt_ok() && !(apply && comb_prev) && !hcld_ && !taps_on_;
     mtl::Dispatch d1;
-    if (apply && comb_prev) {
+    if (fold_a || fold_b) {
+        // (no norm dispatch)
+    } else if (apply && comb_prev) {
         const uint32_t tk = TOPK;
         d1.p = P(lib_, "gr_norm_comb", {}, "gr_norm_comb");
         d1.args = {mtl::Arg::B(R_), mtl::Arg::B(ye_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset),
@@ -1479,10 +1529,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
         d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
                    mtl::Arg::V(a)};
     }
-    d1.grid[0] = HC;
-    d1.grid[1] = ntok;
-    d1.tg[0] = 256;
-    push(ds, d1);
+    if (!fold_a && !fold_b) {
+        d1.grid[0] = HC;
+        d1.grid[1] = ntok;
+        d1.tg[0] = 256;
+        push(ds, d1);
+    }
     // each matrix: its load-time Q8_0 copy (q8off_), else the file's own tensor (Unsloth's are Q8_0 already, their
     // inject rows F32)
     auto src = [&](const gguf::Tensor& t) -> std::pair<const mtl::Buffer*, size_t> {
@@ -1503,6 +1555,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+    if (fold_b) {
+        const char* dnb = q8 ? (injf ? "gr_downn_q8f" : "gr_downn_q8") : (injf ? "gr_downn_bf16f" : "gr_downn_bf16");
+        d2.p = P(lib_, dnb, mtl::Constants().i(1, ntok), std::string(dnb) + "#" + std::to_string(ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(R_), mtl::Arg::B(lo_), mtl::Arg::B(inj_[1 - cur_inj_]),
+                   mtl::Arg::V(a), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(rsb_)};
+    }
     d2.grid[0] = LR + HC;
     d2.tg[0] = 256;
     push(ds, d2);
@@ -1516,6 +1574,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
     d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
+    if (fold_b) {
+        const char* upb = q8u ? "gr_upn_q8" : "gr_upn";
+        d3.p = P(lib_, upb, x16c(uc), x16k(std::string(upb) + "#" + std::to_string(ntok) + (raw ? "#raw" : "")));
+        d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(R_), mtl::Arg::B(out.b), mtl::Arg::V(au),
+                   mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(rsb_)};
+    }
     d3.grid[0] = N / 16;
     d3.tg[0] = 256;
     push(ds, d3);
@@ -1605,6 +1669,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, d);
             if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
             act_rot(ds, XY_, G_ZV, ntok);
+            if (hcf_ok()) hcf_next_ = b + "hc_ffn";
             gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
         } else {
         d.args = {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
@@ -1619,6 +1684,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         (void) self_commit;   // the history ping-pong turns after the window (run) or at commit
         if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
         act_rot(ds, XY_, G_ZV, ntok);
+        if (hcf_ok()) hcf_next_ = b + "hc_ffn";
         gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
         loop_lora(ds, l, kGdnOut, XY_.b, G_ZV, bo_, 0, N, ntok);
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the block input to the block output)
@@ -1715,6 +1781,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, m);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         act_rot(ds, XQ_, G_QOUT, ntok);
+        if (hcf_ok()) hcf_next_ = b + "hc_ffn";
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
         loop_lora(ds, l, kQsaO, XQ_.b, G_QOUT, bo_, 0, N, ntok);
         loop_lora(ds, l, kAttn, XA_.b, N, bo_, 0, N, ntok);
@@ -2042,6 +2109,18 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             dd.p = P(lib_, dcn, ac_dn, dcn + ak);
             dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_),
                        mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(bo_), mtl::Arg::B(dcnt_)};
+            if (hcf_ok() && hcf_comb_next(l) && td.type == ref::IQ4_NL) {   // K5 a: + bo applied to R, xn by the last row block
+                const std::string dch = "moe_down_comb_hcf_" + std::to_string(td.type) + "_" + std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
+                dd.p = P(lib_, dch, ac_dn, dch + ak);
+                struct HcfArgs { uint32_t n_embd, hc; float eps; uint32_t pad; } ha{(uint32_t) N, (uint32_t) HC, eps_, 0u};
+                dd.args.push_back(mtl::Arg::B(R_));
+                dd.args.push_back(mtl::Arg::B(inj_[cur_inj_]));
+                dd.args.push_back(mtl::Arg::B(W_, T(hcf_comb_pre(l) + "_norm.weight").offset));
+                dd.args.push_back(mtl::Arg::B(xn_));
+                dd.args.push_back(mtl::Arg::B(hcnt_));
+                dd.args.push_back(mtl::Arg::V(ha));
+                hcf_done_ = true;
+            }
         }
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
@@ -2057,6 +2136,17 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Dispatch d;
         d.p = P(lib_, k_comb(), {}, k_comb());
         d.args = {mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(bo_), mtl::Arg::V(a)};
+        if (hcf_ok() && hcf_comb_next(l)) {   // K5 a: moe_combine_hcf (the same sums as moe_combine_sh2) + bo applied to R, xn by the last
+            d.p = P(lib_, "moe_combine_hcf", {}, "moe_combine_hcf");
+            struct HcfArgs { uint32_t n_embd, hc; float eps; uint32_t pad; } ha{(uint32_t) N, (uint32_t) HC, eps_, 0u};
+            d.args.push_back(mtl::Arg::B(R_));
+            d.args.push_back(mtl::Arg::B(inj_[cur_inj_]));
+            d.args.push_back(mtl::Arg::B(W_, T(hcf_comb_pre(l) + "_norm.weight").offset));
+            d.args.push_back(mtl::Arg::B(xn_));
+            d.args.push_back(mtl::Arg::B(hcnt_));
+            d.args.push_back(mtl::Arg::V(ha));
+            hcf_done_ = true;
+        }
         d.grid[0] = (ntok * N + 255) / 256;
         d.tg[0] = 256;
         push(ds, d);

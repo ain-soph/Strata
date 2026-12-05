@@ -18,28 +18,31 @@ struct HcfArgs {
     uint pad;
 };
 
-static inline void hcf_apply(device float* R, device const float* inj, constant HcfArgs& h, int t, int row, float v) {
+// R is read back by the last threadgroup after the other threadgroups wrote it: a device-coherent pointer (moe_dcomb.metal's ye;
+// a plain pointer read stale lines on the M5 Ultra in the persistent-kernel probe)
+typedef device coherent(device) float* HcR;
+static inline void hcf_apply(HcR R, device const float* inj, constant HcfArgs& h, int t, int row, float v) {
 #ifdef HCF_NO_APPLY
     return;
 #endif
     const int n = int(h.n_embd), hc = int(h.hc);
     for (int c = 0; c < hc; ++c) {
         const float g = 2.0f / (1.0f + exp(-inj[t * hc + c] / float(hc)));
-        device float* r = R + (t * hc + c) * n + row;
+        HcR r = R + (t * hc + c) * n + row;
         *r = fma(v, g, *r);
     }
 }
 
 // R' (every stream, token) -> xn.  NTH threads (128 or 256); part: 4 * 8 floats of threadgroup memory
 template <int NTH>
-static inline void hcf_norm(device const float* R, device const float* w_norm, device float* xn, constant HcfArgs& h, int ntok,
+static inline void hcf_norm(HcR R, device const float* w_norm, device float* xn, constant HcfArgs& h, int ntok,
                             ushort tid, ushort sg, ushort lane, threadgroup float* part) {
-    constexpr int NV = 256 / NTH, NJ = 10;
+    constexpr int NV = 256 / NTH, NJ = GR_NJ;
     const int n = int(h.n_embd);
     for (int t = 0; t < ntok; ++t) {
         float v[4][NV][NJ];
         for (int c = 0; c < 4; ++c) {
-            device const float* r = R + (t * 4 + c) * n;
+            HcR r = R + (t * 4 + c) * n;
             for (int m = 0; m < NV; ++m) {
                 const int vt = int(tid) + NTH * m;
                 float ss = 0.0f;
@@ -94,7 +97,7 @@ static inline bool hcf_last(device atomic_uint* counter, uint ngx, ushort tid, t
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv_hcf(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                      device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
-                     device float* R [[buffer(5)]], device const float* inj [[buffer(6)]],
+                     HcR R [[buffer(5)]], device const float* inj [[buffer(6)]],
                      device const float* w_norm [[buffer(7)]], device float* xn [[buffer(8)]],
                      device atomic_uint* counter [[buffer(9)]], constant HcfArgs& h [[buffer(10)]],
                      uint3 tg [[threadgroup_position_in_grid]], uint3 ngv [[threadgroups_per_grid]],
@@ -169,7 +172,7 @@ kernel void gemv_hcf(device const uchar* W [[buffer(0)]], device const float* xp
 kernel void moe_combine_hcf(device const float* ye [[buffer(0)]], device const int* plan [[buffer(1)]],
                             device const float* ysh [[buffer(2)]], device const float* sg [[buffer(3)]],
                             device float* bo [[buffer(4)]], constant GlueArgs& a [[buffer(5)]],
-                            device float* R [[buffer(6)]], device const float* inj [[buffer(7)]],
+                            HcR R [[buffer(6)]], device const float* inj [[buffer(7)]],
                             device const float* w_norm [[buffer(8)]], device float* xn [[buffer(9)]],
                             device atomic_uint* counter [[buffer(10)]], constant HcfArgs& h [[buffer(11)]],
                             uint3 tg [[threadgroup_position_in_grid]], uint3 ngv [[threadgroups_per_grid]],
@@ -201,6 +204,83 @@ kernel void moe_combine_hcf(device const float* ye [[buffer(0)]], device const i
 #define GVH(F) GVH_(F)
 GVH(T_F32) GVH(T_BF16) GVH(T_Q8_0) GVH(T_Q4_0) GVH(T_Q5_0) GVH(T_IQ4_NL) GVH(T_IQ4_XS) GVH(T_Q2_0) GVH(T_IQ3_S) GVH(T_Q3_K)
 GVH(T_Q4_K) GVH(T_Q5_K) GVH(T_Q6_K)
+// K5 (a) in the engine: gemvh_<type>_<L>_<R>_<S>_<K> under gemv's tile names (the mixer outputs' tiles, NR 1 / 2)
+#define GVHT_(F, L, R, S, K) template [[host_name("gemvh_" #F "_" #L "_" #R "_" #S "_" #K)]] kernel decltype(gemv_hcf<F, L, R, S, K>) gemv_hcf<F, L, R, S, K>;
+#define GVHT(F, L, R, S, K) GVHT_(F, L, R, S, K)
+// (32, 1, 8, 2 is gemvh_<type> above: one host name per instantiation)
+#define GVHT_SET(F) GVHT(F, 32, 2, 4, 2) GVHT(F, 16, 1, 4, 1) GVHT(F, 16, 2, 4, 1) GVHT(F, 32, 1, 4, 1) \
+                    GVHT(F, 32, 2, 4, 1) GVHT(F, 8, 1, 4, 1) GVHT(F, 8, 2, 4, 1)
+GVHT_SET(T_Q8_0) GVHT_SET(T_BF16) GVHT_SET(T_F32)
+
+// moe_down_comb (moe_dcomb.metal) with the follow-on: each row block's finisher combines its rows into bo AND applies them to R
+// (hcf_apply), then counts on a second counter (cnt2, one uint; zero between dispatches); the finisher that completes the
+// row-block count forms xn for every stream and token (hcf_norm).  Buffers 0..9 as moe_down_comb, 10 R, 11 inj, 12 w_norm, 13 xn,
+// 14 cnt2, 15 HcfArgs.  bo / R / xn bitwise moe_down_comb + gr_norm2.
+template <int F, int LPR, int NR, int SG>
+kernel void moe_down_comb_hcf(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
+                              device coherent(device) float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
+                              constant MoeArgs& a [[buffer(4)]], device const float* hs16 [[buffer(5)]],
+                              device const float* ysh [[buffer(6)]], device const float* sgl [[buffer(7)]],
+                              device float* bo [[buffer(8)]], device atomic_uint* cnt [[buffer(9)]],
+                              HcR R [[buffer(10)]], device const float* inj [[buffer(11)]], device const float* w_norm [[buffer(12)]],
+                              device float* xn [[buffer(13)]], device atomic_uint* cnt2 [[buffer(14)]], constant HcfArgs& hh [[buffer(15)]],
+                              uint3 tg [[threadgroup_position_in_grid]], uint3 ngv [[threadgroups_per_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR, RPT = SG * RG * NR, TK = ROUTE_K;
+    constexpr uint DCOMB_STRIDE = 32u;   // 128 B
+    const int g = int(tg.y), ng = plan[P_NG];
+    if (g >= ng) return;
+    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup uint last;
+    threadgroup float part[32];
+    device atomic_uint* ctr = cnt + tg.x * DCOMB_STRIDE;
+    load_tab<F>(tab, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const int li = lane % LPR;
+        const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
+        const ulong ex = (ulong)plan[P_GEXP + g];
+        const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+        device const uchar* d0 = W + ex * a.d_stride + a.down_off + (ulong)row0 * a.d_row;
+        typedef device coherent(device) float* YP;
+        if (ne >= 1 && ne <= 4) dnc_rows<F, LPR, NR, YP>(d0, h, hs16, ye, plan, c, ne, row0, li, a, tab);
+        else
+            for (int k = 0; k < ne; k += 4) dnc_rows<F, LPR, NR, YP>(d0, h, hs16, ye, plan, c + k, min(4, ne - k), row0, li, a, tab);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (tid == 0) last = atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed) == uint(ng) - 1u ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!last) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device);
+    const int n = int(a.n_embd), rb = int(tg.x) * RPT;
+    for (int i = tid; i < RPT * int(a.n_tok); i += SG * 32) {
+        const int t = i / RPT, k = rb + i % RPT;
+        if (k >= n) continue;
+        int e[TK];
+        for (int j = 0; j < TK; ++j) e[j] = plan[P_TOKENT + t * TK + j];
+        const float gs = 1.0f / (1.0f + exp(-sgl[t]));
+        const float shv = ysh[t * n + k];
+        float y[TK];
+        for (int j = 0; j < TK; ++j) y[j] = ye[e[j] * n + k];
+        float s = 0.0f;
+        for (int j = 0; j < TK; ++j) s += y[j];
+        const float v = fma(gs, shv, s);
+        bo[t * n + k] = v;
+        hcf_apply(R, inj, hh, t, k, v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) atomic_store_explicit(ctr, 0u, memory_order_relaxed);
+    // second level: the row block is done (bo and R); the finisher of the last row block forms xn
+    if (!hcf_last(cnt2, ngv.x, tid, &last)) return;
+    hcf_norm<SG * 32>(R, w_norm, xn, hh, int(a.n_tok), tid, sg, lane, part);
+    if (tid == 0) atomic_store_explicit(cnt2, 0u, memory_order_relaxed);
+}
+#define DNCH_(F, L, R, S) template [[host_name("moe_down_comb_hcf_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down_comb_hcf<F, L, R, S>) moe_down_comb_hcf<F, L, R, S>;
+#define DNCH(F, L, R, S) DNCH_(F, L, R, S)
+DNCH(T_IQ4_NL, 4, 2, 4) DNCH(T_IQ4_NL, 4, 1, 4) DNCH(T_IQ4_NL, 8, 2, 4) DNCH(T_IQ4_NL, 8, 1, 4)
 
 // timing probe: an empty kernel (the cost of one dependent dispatch)
 kernel void noop_k(device float* x [[buffer(0)]], uint t [[thread_position_in_grid]]) {

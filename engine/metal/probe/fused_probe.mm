@@ -706,6 +706,50 @@ void cb2_probe(Ctx& C) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------- slc
+// Can idle DRAM bandwidth during latency-bound dependent phases be spent pulling the NEXT bandwidth-bound phase's weights
+// into the system level cache?  A "layer" = 3 dependent 2.25 MiB phases (HC-like, barrier between) then one S MiB phase
+// (GDN-projection-like).  Prefetch variant: a streaming read of the S MiB the big phase will read, spread over the three
+// small phases' barrier groups (no barrier of its own, G threadgroups), output discarded.  40 layers, distinct addresses.
+void slc_probe(Ctx& C) {
+    std::printf("\n== slc: prefetch the next big phase into the SLC during latency-bound phases (40 layers per command buffer)\n");
+    warm(C.q, C.p_chunk, C.src, C.out);
+    std::printf("%-8s %-6s %12s %12s %12s %10s\n", "big MiB", "pf G", "base us/lay", "pref us/lay", "saved us", "big alone");
+    for (double big : {8.0, 16.0, 24.0, 32.0}) {
+        const uint32_t ns = (uint32_t) (2.25 * 1048576 / 16), nb = (uint32_t) (big * 1048576 / 16);
+        const size_t lay = (((size_t) (3 * 2.25 * 1048576) + (size_t) (big * 1048576)) + 4095) & ~(size_t) 4095;
+        const int L = (int) std::min<size_t>(40, C.src_bytes / lay);
+        auto layer_off = [&](int l) { return (size_t) l * lay; };
+        // the big phase alone (for reference): one dispatch per layer, barrier between
+        const double alone = gpu_med(C.q, MTLDispatchTypeConcurrent, 7, [&](id<MTLComputeCommandEncoder> e) {
+            for (int l = 0; l < L; ++l) { if (l) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; enc_chunk(e, C, nb, 0, layer_off(l) + (size_t) (3 * 2.25 * 1048576), 256); }
+        }) / L;
+        for (uint32_t pg : {0u, 128u, 256u, 512u, 1024u}) {
+            auto run = [&](bool pf) {
+                return gpu_med(C.q, MTLDispatchTypeConcurrent, 9, [&](id<MTLComputeCommandEncoder> e) {
+                    for (int l = 0; l < L; ++l) {
+                        const size_t o = layer_off(l), ob = o + (size_t) (3 * 2.25 * 1048576);
+                        for (int k = 0; k < 3; ++k) {
+                            if (l || k) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            enc_chunk(e, C, ns, 0, o + (size_t) (k * 2.25 * 1048576), 128);
+                            if (pf) enc_chunk(e, C, nb / 3, 0, ob + (size_t) k * (nb / 3) * 16, pg);   // a third of the big phase's bytes
+                        }
+                        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        enc_chunk(e, C, nb, 0, ob, 256);
+                    }
+                }) / L;
+            };
+            if (pg == 0) {
+                const double b = run(false);
+                std::printf("%-8.0f %-6s %12.2f %12s %12s %10.2f\n", big, "-", b * 1e6, "-", "-", alone * 1e6);
+                continue;
+            }
+            const double b = run(false), p = run(true);
+            std::printf("%-8.0f %-6u %12.2f %12.2f %12.2f %10.2f\n", big, pg, b * 1e6, p * 1e6, (b - p) * 1e6, alone * 1e6);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------- hc
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
 struct HcpArgs { uint32_t nreads, set0, nsets, stride, o_inj, o_up, o_norm, pad; };
@@ -764,7 +808,14 @@ void hc_probe(Ctx& C, const std::vector<int>& Ts, const std::vector<uint32_t>& P
             mtl::Pipeline pn = C.cx.pipeline(lib, "gr_norm2"),
                           pd = C.cx.pipeline(lib, injf ? "gr_down_q8f_8_8" : "gr_down_q8_8_8", mtl::Constants().i(1, T)),
                           pu = C.cx.pipeline(lib, "gr_up_q8", mtl::Constants().i(1, T)),
-                          pp = C.cx.pipeline(lib, injf ? "hc_persist_q8f" : "hc_persist_q8", mtl::Constants().i(1, T));
+                          pp = C.cx.pipeline(lib, injf ? "hc_persist_q8f" : "hc_persist_q8", mtl::Constants().i(1, T)),
+                          ppre = C.cx.pipeline(lib, injf ? "hc_persist_pre_q8f" : "hc_persist_pre_q8", mtl::Constants().i(1, T)),
+                          pfn = C.cx.pipeline(lib, "hcf_norm", mtl::Constants().i(1, T)),
+                          pfd = C.cx.pipeline(lib, injf ? "hcf_down_q8f" : "hcf_down_q8", mtl::Constants().i(1, T)),
+                          pfu = C.cx.pipeline(lib, "hcf_up_q8", mtl::Constants().i(1, T));
+            if (T == Ts.front())
+                std::printf("max threads per threadgroup: persist %d, persist_pre %d, hcf_norm %d, hcf_down %d, hcf_up %d (all must be >= 256)\n",
+                            pp.max_threads, ppre.max_threads, pfn.max_threads, pfd.max_threads, pfu.max_threads);
             const GrArgs a{(uint32_t) N, (uint32_t) HC, (uint32_t) LR, (uint32_t) T, 1u, 1e-6f};
             GrArgs au = a;
             au.n_tok = MAXT;
@@ -811,13 +862,13 @@ void hc_probe(Ctx& C, const std::vector<int>& Ts, const std::vector<uint32_t>& P
                 });
             };
             // persistent: `per` reads per dispatch (1 = one dispatch a read, barrier between; reads = all in one dispatch)
-            auto pers = [&](int nr, int per, uint32_t P) {
+            auto pers = [&](int nr, int per, uint32_t P, const mtl::Pipeline* pipe = nullptr) {
                 return run_cb(C.q, MTLDispatchTypeConcurrent, [&](id<MTLComputeCommandEncoder> e) {
                     for (int r0 = 0, k = 0; r0 < nr; r0 += per, ++k) {
                         if (r0) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         const HcpArgs h{(uint32_t) std::min(per, nr - r0), (uint32_t) r0, (uint32_t) NSETS, (uint32_t) set,
                                         (uint32_t) wd, (uint32_t) (wd + wi), (uint32_t) (wd + wi + wu), 0};
-                        [e setComputePipelineState:PS(pp)];
+                        [e setComputePipelineState:PS(pipe ? *pipe : pp)];
                         [e setBuffer:MB(W) offset:0 atIndex:0];
                         [e setBuffer:MB(R) offset:0 atIndex:1];
                         [e setBuffer:MB(bo) offset:0 atIndex:2];
@@ -831,6 +882,41 @@ void hc_probe(Ctx& C, const std::vector<int>& Ts, const std::vector<uint32_t>& P
                         [e setBytes:&au length:sizeof au atIndex:10];
                         [e setBytes:&h length:sizeof h atIndex:11];
                         [e dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                });
+            };
+            // three dispatches a read with no barrier between them (counters + weight prefetch), a barrier before the next read
+            auto flagc = [&](int nr) {
+                return run_cb(C.q, MTLDispatchTypeConcurrent, [&](id<MTLComputeCommandEncoder> e) {
+                    for (int r = 0; r < nr; ++r) {
+                        const size_t o = (size_t) (r % NSETS) * set, co = (size_t) (8 * r);
+                        if (r) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        [e setComputePipelineState:PS(pfn)];
+                        [e setBuffer:MB(R) offset:0 atIndex:0];
+                        [e setBuffer:MB(bo) offset:0 atIndex:1];
+                        [e setBuffer:MB(inj) offset:0 atIndex:2];
+                        [e setBuffer:MB(W) offset:o + wd + wi + wu atIndex:3];
+                        [e setBuffer:MB(xn[1]) offset:0 atIndex:4];
+                        [e setBytes:&a length:sizeof a atIndex:5];
+                        [e setBuffer:MB(bar) offset:co atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(HC, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [e setComputePipelineState:PS(pfd)];
+                        [e setBuffer:MB(W) offset:o atIndex:0];
+                        [e setBuffer:MB(W) offset:o + wd atIndex:1];
+                        [e setBuffer:MB(xn[1]) offset:0 atIndex:2];
+                        [e setBuffer:MB(lo[1]) offset:0 atIndex:3];
+                        [e setBuffer:MB(io[1]) offset:0 atIndex:4];
+                        [e setBytes:&a length:sizeof a atIndex:5];
+                        [e setBuffer:MB(bar) offset:co atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(LR + HC, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [e setComputePipelineState:PS(pfu)];
+                        [e setBuffer:MB(W) offset:o + wd + wi atIndex:0];
+                        [e setBuffer:MB(lo[1]) offset:0 atIndex:1];
+                        [e setBuffer:MB(xn[1]) offset:0 atIndex:2];
+                        [e setBuffer:MB(xp[1]) offset:0 atIndex:3];
+                        [e setBytes:&au length:sizeof au atIndex:4];
+                        [e setBuffer:MB(bar) offset:co atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(N / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                 });
             };
@@ -849,35 +935,45 @@ void hc_probe(Ctx& C, const std::vector<int>& Ts, const std::vector<uint32_t>& P
                 return std::make_pair(r && x && l && i && p, std::string(b));
             };
             const double bytes = (double) (wd + wi + wu + wn);
-            // the chain, timed (fresh state each run) and its outputs kept
-            std::vector<double> tc;
-            for (int k = 0; k < 9; ++k) { reset(0); tc.push_back(chain(reads).gpu); }
+            // configurations: 0 = the chain; then (P, reads per dispatch).  Warm the GPU clocks first (0.4 s of the chain), then time
+            // every configuration interleaved, 11 rounds (a cold start after the host-side weight generation biased the first run)
+            struct Cfg { uint32_t P; int per; int kind; };   // kind 0 chain, 1 persist, 2 persist + prefetch, 3 flag chain
+            std::vector<Cfg> cfgs = {{0, 0, 0}, {0, 0, 3}};
+            for (uint32_t P : Ps) for (int per : {1, reads}) cfgs.push_back({P, per, 1});
+            for (uint32_t P : {260u, 320u}) for (int per : {1, reads}) cfgs.push_back({P, per, 2});
+            { const double t0 = host_s(); while (host_s() - t0 < 0.4) { reset(0); chain(reads); } }
+            std::vector<std::vector<double>> tm(cfgs.size());
+            std::vector<bool> tmo(cfgs.size(), false);
+            for (int k = 0; k < 11; ++k)
+                for (size_t c = 0; c < cfgs.size(); ++c) {
+                    if (cfgs[c].kind == 0) { reset(0); tm[c].push_back(chain(reads).gpu); continue; }
+                    reset(1);
+                    if (cfgs[c].kind == 3) {
+                        tm[c].push_back(flagc(reads).gpu);
+                        if (bar.as<uint32_t>()[2 * (reads - 1) + 1] != (uint32_t) (LR + HC)) tmo[c] = true;
+                        continue;
+                    }
+                    tm[c].push_back(pers(reads, cfgs[c].per, cfgs[c].P, cfgs[c].kind == 2 ? &ppre : nullptr).gpu);
+                    const uint32_t want = (3 * (uint32_t) (cfgs[c].per == 1 ? 1 : reads) - 1) * cfgs[c].P;
+                    if (bar.as<uint32_t>()[0] != want) tmo[c] = true;   // a timed-out grid barrier leaves the counter short
+                }
             reset(0);
             chain(reads);
             save(0);
-            const double ch = med(tc) / reads;
+            const double ch = med(tm[0]) / reads;
             std::printf("%-4d %-22s %6s %10.2f %10.1f %9s\n", T, "chain (3 disp, 3 bar)", "-", ch * 1e6, bytes / ch / 1e9, "1.00x");
-            for (uint32_t P : Ps) {
-                for (int per : {1, reads}) {
-                    std::vector<double> tp;
-                    bool timeout = false;
-                    for (int k = 0; k < 9; ++k) {
-                        reset(1);
-                        tp.push_back(pers(reads, per, P).gpu);
-                        // a timed-out grid barrier leaves the counter short of its target
-                        const uint32_t want_per = per == 1 ? (3 * 1 - 1) * P : (3 * (uint32_t) reads - 1) * P;
-                        if (bar.as<uint32_t>()[0] != want_per) timeout = true;
-                    }
-                    reset(1);
-                    pers(reads, per, P);
-                    save(1);
-                    const auto [ok, s] = same();
-                    const double t = med(tp) / reads;
-                    char nm[40];
-                    std::snprintf(nm, sizeof nm, per == 1 ? "persist (1 disp/read)" : "persist (1 disp/80)");
-                    std::printf("%-4d %-22s %6u %10.2f %10.1f %8.2fx  %s%s%s\n", T, nm, P, t * 1e6, bytes / t / 1e9, ch / t, s.c_str(),
-                                ok ? "  BITWISE" : "  DIFFERENT", timeout ? "  TIMEOUT" : "");
-                }
+            for (size_t c = 1; c < cfgs.size(); ++c) {
+                reset(1);
+                if (cfgs[c].kind == 3) flagc(reads);
+                else pers(reads, cfgs[c].per, cfgs[c].P, cfgs[c].kind == 2 ? &ppre : nullptr);
+                save(1);
+                const auto [ok, st] = same();
+                const double t = med(tm[c]) / reads;
+                const char* nm = cfgs[c].kind == 3 ? "flag chain (3 disp,1 bar)"
+                               : cfgs[c].kind == 2 ? (cfgs[c].per == 1 ? "persist+pre (1/read)" : "persist+pre (1/80)")
+                               : (cfgs[c].per == 1 ? "persist (1 disp/read)" : "persist (1 disp/80)");
+                std::printf("%-4d %-22s %6u %10.2f %10.1f %8.2fx  %s%s%s\n", T, nm, cfgs[c].P, t * 1e6, bytes / t / 1e9, ch / t, st.c_str(),
+                            ok ? "  BITWISE" : "  DIFFERENT", tmo[c] ? "  TIMEOUT" : "");
             }
         }
         for (int k = 0; k < 2; ++k) { C.cx.free(xn[k]); C.cx.free(lo[k]); C.cx.free(io[k]); C.cx.free(xp[k]); C.cx.free(Rr[k]); }
@@ -904,6 +1000,7 @@ int main(int argc, char** argv) {
     if (mode == "resident" || mode == "all") resident(C);
     if (mode == "cb" || mode == "all") cb_probe(C);
     if (mode == "cb2" || mode == "all") cb2_probe(C);
+    if (mode == "slc" || mode == "all") slc_probe(C);
     if (mode == "hc" || mode == "all") {
         std::vector<uint32_t> Ps = {64, 128, 192, 260};
         if (const char* e = std::getenv("HC_P")) {

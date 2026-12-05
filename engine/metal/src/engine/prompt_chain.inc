@@ -14,6 +14,13 @@ namespace {
 constexpr int PC_QB = G_BUD, PC_QCHUNKS = G_QCHUNKS, PC_TM = 16;
 struct PcDqArgs { uint32_t n_in, n_out, row_bytes, perm; };
 struct PcGemmArgs { int M, N, K, pad; };
+// STRATA_PROMPT_CHAIN_FLASH=1 (K8, opt-in: not bitwise): the chain's QSA attention as qsa_flash (one threadgroup per kv head and row,
+// online softmax) instead of qsa_attn_mm + qsa_merge_h (split-K partials through DRAM); the partials buffer is then not allocated.
+// Only on the M5 layout (coop K4), as the old prompt path's default.
+bool chain_flash() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PROMPT_CHAIN_FLASH"); return e && std::string(e) == "1"; }();
+    return on;
+}
 struct PcDotArgs { uint32_t M, K; };
 struct PcEpiArgs { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PcGdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
@@ -186,7 +193,7 @@ bool Window::pc_setup(int C) {
     b.ggb = F32(MT * G_HV * 2); b.gkq = F32(MT * G_HK); b.go = F32(MT * G_ZV);
     b.qfull = F32(MT * G_QFULL); b.kcur = F32(MT * G_KV); b.vcur = F32(MT * G_KV); b.iqr = F32(MT * G_IQR); b.ikr = F32(MT * G_ID);
     b.qcur = F32(MT * G_QOUT); b.qcurh = F16(MT * G_QOUT); b.qidx = F32(MT * G_IH * G_ID); b.scores = F32(MT * MB);
-    b.qids = alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * G_QH * (G_QD + 2)); b.XQ = F32(4 * MT * G_QOUT + MT * G_QOUT / 16);
+    b.qids = alloc(4 * MT * PC_QB); b.part = chain_flash() && b.k4 ? F32(1) : F32(MT * PC_QCHUNKS * G_QH * (G_QD + 2)); b.XQ = F32(4 * MT * G_QOUT + MT * G_QOUT / 16);
     b.xqh = F16(MT * G_QOUT);
     b.logits = F32(MT * nexp_); b.ids = alloc(4 * MT * TOPK); b.wts = F32(MT * TOPK);
     if (dump_rt_) { b.ids_all = alloc(4 * (size_t) G_NL * MT * TOPK); b.wts_all = F32((size_t) G_NL * MT * TOPK); }   // --dump-routing
@@ -498,6 +505,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
             }
             D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            if (b.k4 && chain_flash()) {
+                // STRATA_PROMPT_CHAIN_FLASH=1 (K8): the whole attention of a (kv head, row) in one threadgroup (qsa_flash, the old prompt
+                // path's M5 kernel): online softmax, no split-K partials in DRAM, no merge; writes the fp16 operand of attn_output itself
+                const uint32_t nq = (uint32_t) nT * G_QOUT;
+                D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
+                D(P_(b.lqsa, "qsa_flash", mtl::Constants().b(7, true), "qsa_flash#k4"),
+                  {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
+                   mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.qfull), mtl::Arg::B(b.xqh), mtl::Arg::V(a)},
+                  G_QKV, nT, 128);
+            } else {
             if (b.k4) {
                 const uint32_t nq = (uint32_t) nT * G_QOUT;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
@@ -518,6 +535,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, G_QH, nT, 256);
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
+            }   // (not chain_flash)
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
             ++qi;
         }

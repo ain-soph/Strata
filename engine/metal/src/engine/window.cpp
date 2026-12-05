@@ -363,6 +363,7 @@ struct PromptBufs {
     bool sxmm = false;           // the .strata experts of a chunk as matmul2d GEMMs on S_K weights (q4m_mm.metal); else the pair kernels
     int C = 0, maxrows = 0, tm = 16;   // tm: the expert plan's tile height
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0, hidden_ms = 0, emb_ms = 0, ple_ms = 0;   // hidden_ms: the host rows computed beside the GPU (pc_host_rows)
+    double enc_ms = 0;   // (ttft-opt) building the chunk's dispatch list (pipelines looked up / made), before it is run
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
@@ -915,6 +916,17 @@ private:
     bool m5_layout() { if (m5_layout_ < 0) m5_layout_ = coop_k4() ? 1 : 0; return m5_layout_ == 1; }
     bool pc_setup(int C);
     void pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0);
+    // (ttft-opt) the prompt chain's libraries compiled on background threads from Window::init on (they took ~12 s at the
+    // first prompt whenever macOS's shader cache had lost them); pc_setup takes them.  STRATA_METAL_PROMPT_WARM=0: off.
+    struct PcLibs { int lib = -1, lgdn = -1, lqsa = -1, lbench = -1; double ms = 0; };
+    std::future<PcLibs> pc_libs_;
+    int lbench_ = -1;   // mm_bench.metal (coop_k4's probe)
+    void pc_warm_libs();
+public:
+    // (ttft-opt) after READY: the prompt chain made ready before the first request (its buffers for the full chunk and the
+    // pipelines of the given chunk sizes, by dummy prompts at cell 0); the caller zeroes the session after it.
+    bool prompt_warm(const std::vector<int>& rows, std::string& err);
+private:
     // the chunk's host rows (the embedding rows and the PLE table rows): computed on a thread while the GPU runs the previous
     // chunk (STRATA_METAL_PROMPT_HOSTPIPE=0 computes them inline before each chunk)
     struct PcHost {
@@ -1050,7 +1062,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
     }
     stream_ = ExpertStream::wanted(f_, *cx_);
-    g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
+    g_f16_auto = f16_auto_for(f_.path, stream_);
+    if (!stream_) pc_warm_libs();   // (ttft-opt) beside the rest of the load   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1662,12 +1675,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch s;
-        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
+        // (ttft-opt, K1) qsa_score_t: the key read once for all the window's rows (bitwise qsa_score's scores);
+        // STRATA_METAL_QSA_SCORE_T=0 keeps qsa_score (a grid row per token)
+        static const bool score_t = !(std::getenv("STRATA_METAL_QSA_SCORE_T") && std::string(std::getenv("STRATA_METAL_QSA_SCORE_T")) == "0");
+        const bool st1 = score_t && !rw;
+        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : st1 ? P(lqsa_, "qsa_score_t", {}, "qsa_score_t") : P(lqsa_, "qsa_score", {}, "qsa_score");
         s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(PL), mtl::Arg::B(DD), mtl::Arg::B(scores_),
                   mtl::Arg::V(a)};
         if (rw) s.args.push_back(mtl::Arg::B(rinfo_));
         s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
-        s.grid[1] = ntok;
+        s.grid[1] = st1 ? 1 : ntok;
         s.tg[0] = 256;
         const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
         if (sel) {
@@ -1675,7 +1692,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 2});
         }
         mtl::Dispatch k;
-        k.p = rw ? P(lqsa_, "qsa_topk2", rc, "qsa_topk#rows") : P(lqsa_, "qsa_topk2", {}, "qsa_topk");
+        // (ttft-opt, K9) STRATA_METAL_TOPK_AGG=0: the radix histogram without the simdgroup aggregation (function constant 10)
+        static const bool topk_agg = !(std::getenv("STRATA_METAL_TOPK_AGG") && std::string(std::getenv("STRATA_METAL_TOPK_AGG")) == "0");
+        if (topk_agg) k.p = rw ? P(lqsa_, "qsa_topk2", rc, "qsa_topk#rows") : P(lqsa_, "qsa_topk2", {}, "qsa_topk");
+        else k.p = rw ? P(lqsa_, "qsa_topk2", mtl::Constants(rc).b(10, false), "qsa_topk#rows#noagg") : P(lqsa_, "qsa_topk2", mtl::Constants().b(10, false), "qsa_topk#noagg");
         k.args = {mtl::Arg::B(scores_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
         if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
         k.grid[0] = ntok;
@@ -2706,6 +2726,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    if (pc_libs_.valid()) pc_libs_.wait();
     pc_drain();
     mtp_wait();
     df2_free();
@@ -4758,7 +4779,8 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
     // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
     const bool windows = windows_env || g_window->looped();
-    static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
+    // (ttft-opt) 16 (was 32): what reaches here past --short-read (24 on Metal) is cheaper through the prompt chain
+    static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 16;
     if (!windows && !g_window->streaming() && n >= min_rows)
         return g_window->prompt(tokens, n, pos0, on_chunk, err, hint_tokens, hint_n);
     if (!windows && g_window->streaming()) {
@@ -4789,6 +4811,16 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
         if (on_chunk && !on_chunk(nullptr, k, pos0 + c, err)) return false;
     }
     return true;
+}
+// (ttft-opt) READY's prompt warm-up (generate.cpp): only where prompts take the prompt chain (Window::prompt).  `rows`: the
+// dummy prompts' sizes.  False with err on a failure; *ran = false when there was nothing to warm.
+bool prompt_warm(const std::vector<int>& rows, bool* ran, std::string& err) {
+    *ran = false;
+    if (g_window == nullptr) return true;
+    static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
+    if (windows_env || g_window->looped() || g_window->streaming()) return true;
+    *ran = true;
+    return g_window->prompt_warm(rows, err);
 }
 bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }

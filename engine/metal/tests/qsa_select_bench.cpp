@@ -1,0 +1,107 @@
+// metal/tests/qsa_select_bench.cpp (ttft-opt) - the QSA index selection at a long context: the scores and the top-k cells of
+// T query rows over every block of a context of `pos` cells, as the prompt chain (qsa_score_mm + qsa_topk) and the decode window
+// (qsa_score / qsa_score_t + qsa_topk2) run them.  Each variant against the original, bitwise (scores and selected cells), then
+// the GPU time of each (median of --reps).
+//   qsa_select_bench [--pos P] [--T 2048] [--reps 5]
+// prompt: qsa_score_mm with the original grid vs the swapped grid (function constant 9); qsa_topk with per-lane atomics vs the
+// simdgroup-aggregated histogram (function constant 10).  decode (T = 1..3): qsa_score vs qsa_score_t; qsa_topk2 the same two.
+#include "mtl_rt.h"
+#include "ref_quant.h"
+#include "engine/geo.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr int QB = strata_metal::geo::BUD, IH = 4, ID = 128;
+struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
+double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    uint32_t pos = 917504 - 2048;
+    int T = 2048, reps = 5;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const std::string k = argv[i];
+        if (k == "--pos") pos = (uint32_t) std::atoll(argv[i + 1]);
+        else if (k == "--T") T = std::atoi(argv[i + 1]);
+        else if (k == "--reps") reps = std::atoi(argv[i + 1]);
+    }
+    mtl::Context cx;
+    const std::string pre = strata_metal::geo::prelude() + "#define NO_GGML_COMMON 1\n";
+    const int lp = cx.compile({"qsa.metal", "qsa_prompt.metal"}, pre), ld = cx.compile({"qsa.metal", "qsa2.metal"}, pre);
+    const uint32_t MAXC = pos + (uint32_t) T + 64, MB = MAXC / 4 + 2;
+    std::printf("device %s, pos %u, T %d, %u blocks, QBUDGET %d\n", cx.device_name().c_str(), pos, T, (pos + T) / 4 + 1, QB);
+    mtl::Buffer qidx = cx.alloc(4 * (size_t) T * IH * ID), pooled = cx.alloc(4 * (size_t) MB * ID), dead = cx.alloc(4 * ID),
+                sa = cx.alloc(4 * (size_t) T * MB), sb = cx.alloc(4 * (size_t) T * MB), ia = cx.alloc(4 * (size_t) T * QB),
+                ib = cx.alloc(4 * (size_t) T * QB);
+    ref::Rng r(7);
+    for (size_t i = 0; i < (size_t) T * IH * ID; ++i) qidx.as<float>()[i] = r.sym();
+    for (size_t i = 0; i < (size_t) MB * ID; ++i) pooled.as<float>()[i] = r.sym() * (0.5f + r.uni());
+    for (int i = 0; i < ID; ++i) dead.as<float>()[i] = r.sym();
+    auto D = [&](const mtl::Pipeline& p, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
+        mtl::Dispatch d; d.p = &p; d.args = std::move(args); d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = 1; d.tg[0] = tg; return d;
+    };
+    auto timeit = [&](const std::vector<mtl::Dispatch>& ds) {
+        cx.run(ds);
+        std::vector<double> t;
+        for (int i = 0; i < reps; ++i) t.push_back(cx.run(ds));
+        return median(t) * 1e3;
+    };
+    auto same = [](const mtl::Buffer& a, const mtl::Buffer& b, size_t n) { return std::memcmp(a.ptr, b.ptr, n) == 0; };
+    int fails = 0;
+    // ---- prompt: qsa_score_mm (grid order) + qsa_topk (histogram)
+    {
+        QsaArgs a{pos, 0, MAXC, (uint32_t) T, 1e-6f};
+        const uint32_t gb = (pos + T) / 4 / 64 + 1, gt = ((uint32_t) T + 15) / 16;
+        mtl::Pipeline s0 = cx.pipeline(lp, "qsa_score_mm"), s1 = cx.pipeline(lp, "qsa_score_mm", mtl::Constants().b(9, true)),
+                      k0 = cx.pipeline(lp, "qsa_topk", mtl::Constants().b(10, false)), k1 = cx.pipeline(lp, "qsa_topk");
+        const auto d0 = D(s0, {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(sa), mtl::Arg::V(a)}, gb, gt, 128);
+        const auto d1 = D(s1, {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(sb), mtl::Arg::V(a)}, gt, gb, 128);
+        cx.run({d0}); cx.run({d1});
+        bool ok = true;
+        for (int t = 0; t < T && ok; ++t) {   // every row's blocks 0..n_bid (the rest is never read)
+            const size_t nb = (pos + t + 1) / 4 + 1;
+            ok = std::memcmp(sa.as<float>() + (size_t) t * MB, sb.as<float>() + (size_t) t * MB, 4 * nb) == 0;
+        }
+        fails += !ok;
+        const auto t0 = D(k0, {mtl::Arg::B(sa), mtl::Arg::B(ia), mtl::Arg::V(a)}, (uint32_t) T, 1, 1024);
+        const auto t1 = D(k1, {mtl::Arg::B(sa), mtl::Arg::B(ib), mtl::Arg::V(a)}, (uint32_t) T, 1, 1024);
+        cx.run({t0}); cx.run({t1});
+        const bool okk = same(ia, ib, 4 * (size_t) T * QB);
+        fails += !okk;
+        std::printf("prompt  scores: swapped grid %s; top-k: aggregated histogram %s\n", ok ? "BITWISE" : "DIFFER", okk ? "BITWISE" : "DIFFER");
+        std::printf("prompt  T %d: qsa_score_mm %.2f ms -> swapped %.2f ms; qsa_topk %.2f ms -> aggregated %.2f ms\n", T,
+                    timeit({d0}), timeit({d1}), timeit({t0}), timeit({t1}));
+    }
+    // ---- decode: T = 1..3 rows at the end of the context
+    for (int nt = 1; nt <= 3; ++nt) {
+        QsaArgs a{pos + (uint32_t) T - (uint32_t) nt, 0, MAXC, (uint32_t) nt, 1e-6f};
+        const uint32_t gx = (a.pos0 + nt) / 4 / 8 + 1;
+        mtl::Pipeline s0 = cx.pipeline(ld, "qsa_score"), s1 = cx.pipeline(ld, "qsa_score_t"),
+                      k0 = cx.pipeline(ld, "qsa_topk2", mtl::Constants().b(10, false)), k1 = cx.pipeline(ld, "qsa_topk2");
+        const auto d0 = D(s0, {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(sa), mtl::Arg::V(a)}, gx, (uint32_t) nt, 256);
+        const auto d1 = D(s1, {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(sb), mtl::Arg::V(a)}, gx, 1, 256);
+        cx.run({d0}); cx.run({d1});
+        bool ok = true;
+        for (int t = 0; t < nt && ok; ++t) {
+            const size_t nb = (a.pos0 + t + 1) / 4 + 1;
+            ok = std::memcmp(sa.as<float>() + (size_t) t * MB, sb.as<float>() + (size_t) t * MB, 4 * nb) == 0;
+        }
+        fails += !ok;
+        const auto t0 = D(k0, {mtl::Arg::B(sa), mtl::Arg::B(ia), mtl::Arg::V(a)}, (uint32_t) nt, 1, 1024);
+        const auto t1 = D(k1, {mtl::Arg::B(sa), mtl::Arg::B(ib), mtl::Arg::V(a)}, (uint32_t) nt, 1, 1024);
+        cx.run({t0}); cx.run({t1});
+        const bool okk = same(ia, ib, 4 * (size_t) nt * QB);
+        fails += !okk;
+        std::printf("decode  T %d: qsa_score %.3f ms -> qsa_score_t %.3f ms (%s); qsa_topk2 %.3f ms -> aggregated %.3f ms (%s)\n", nt,
+                    timeit({d0}), timeit({d1}), ok ? "BITWISE" : "DIFFER", timeit({t0}), timeit({t1}), okk ? "BITWISE" : "DIFFER");
+    }
+    std::printf("%s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}

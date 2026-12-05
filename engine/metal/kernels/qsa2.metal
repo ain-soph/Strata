@@ -139,12 +139,15 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
         const int shift = 24 - 8 * pass;
         if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint b = tid; b < nb; b += 1024) {
-            const uint k = okey(sc[b]);
-            if ((k & pmask) == prefix) {
-                const uint w = b < n_bid ? 4u : (n_kv & 3u);
-                if (w) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], w, memory_order_relaxed);
+        for (uint b0 = 0; b0 < nb; b0 += 1024) {   // (ttft-opt) every lane of a simdgroup takes part in hist_add_agg
+            const uint b = b0 + tid;
+            uint w = 0, bin = 0;
+            if (b < nb) {
+                const uint k = okey(sc[b]);
+                if ((k & pmask) == prefix) { w = b < n_bid ? 4u : (n_kv & 3u); bin = (k >> shift) & 255u; }
             }
+            if (agg_hist) hist_add_agg(hist, bin, w, lane);
+            else if (w) atomic_fetch_add_explicit(&hist[bin], w, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // thread i < 256 holds bin 255 - i: an exclusive prefix over i = the cells of the higher digits

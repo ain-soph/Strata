@@ -249,12 +249,63 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     if (lane == 0) scores[uint(t) * (a.max_cells / 4 + 2) + b] = s;
 }
 
+// (ttft-opt, K1) qsa_score for a window's rows at once: a simdgroup per block reads the block's key ONCE and scores it for
+// every row of the window (qsa_score read the whole pooled table once a row).  Each (row, block) score is qsa_score's own
+// arithmetic in the same order, so the scores are bitwise the same.  grid (ceil(max blocks / 8), 1), 256 threads.  Not for
+// the batch rows (rinfo: a slot's own pooled table per row): those keep qsa_score.
+kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+                        device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
+                        constant QsaArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg.x * 8 + sg;
+    const uint nt = a.n_tok, last_bid = (a.pos0 + nt) >> 2;   // the last row's n_bid: no row scores a block past it
+    if (b > last_bid) return;
+    float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
+    if (b < last_bid)   // some row reads block b from the pooled table
+        for (int i = 0; i < 4; ++i) kp[i] = pooled[b * ID + lane + 32 * i];
+    for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
+    const uint stride = a.max_cells / 4 + 2;
+    for (uint t = 0; t < nt; ++t) {
+        const uint n_kv = a.pos0 + t + 1, n_bid = n_kv >> 2;
+        if (b > n_bid) continue;
+        const bool tail = b == n_bid;
+        float s = 0.0f;
+        for (int h = 0; h < IH; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 4; ++i) d = fma(qidx[(t * IH + h) * ID + lane + 32 * i], tail ? kd[i] : kp[i], d);
+            d = simd_sum(d);
+            s += max(d, 0.0f);
+        }
+        if (tail && (n_kv & 3) != 0) s += 1e9f;
+        if (lane == 0) scores[t * stride + b] = s;
+    }
+}
+
 // ids [n_tok][QBUDGET], ascending.  One threadgroup of 1024 threads per token.  Order key of a float: larger score =
 // larger key; a radix select (4 passes of 8 bits) over the blocks with weights = their cell counts finds the
 // threshold key T and how many cells with key == T to take (the lowest cells first).
 static inline uint okey(float f) {
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// (ttft-opt) function constant 10 = false: the old per-lane atomics (A/B); default on
+constant bool QSA_AGG_HIST [[function_constant(10)]];
+constant bool agg_hist = !is_function_constant_defined(QSA_AGG_HIST) || QSA_AGG_HIST;
+// (ttft-opt, K9) the radix histogram's increments aggregated per simdgroup: the lanes that hit the same bin add once (the
+// first pass sees the scores' top byte - sign and exponent - in a few bins, so 1024 threads were serialised on a handful of
+// atomics).  The counts are the same integers, so the selection is bitwise the same.  `w` = 0: the lane adds nothing.
+static inline void hist_add_agg(threadgroup atomic_uint* hist, uint bin, uint w, ushort lane) {
+    uint mine = w ? bin : 0xffffffffu;
+    for (;;) {
+        const uint lead = simd_min(mine);
+        if (lead == 0xffffffffu) break;
+        const bool eq = mine == lead;
+        const uint tot = simd_sum(eq ? w : 0u);
+        const ushort first = simd_min(eq ? lane : ushort(0xffff));
+        if (lane == first) atomic_fetch_add_explicit(&hist[lead], tot, memory_order_relaxed);
+        if (eq) mine = 0xffffffffu;
+    }
 }
 kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [[buffer(1)]],
                      constant QsaArgs& a [[buffer(2)]],
@@ -277,12 +328,15 @@ kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [
         const int shift = 24 - 8 * pass;
         if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint b = tid; b < nb; b += 1024) {
-            const uint k = okey(sc[b]);
-            if ((k & pmask) == prefix) {
-                const uint w = b < n_bid ? 4u : (n_kv & 3u);
-                if (w) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], w, memory_order_relaxed);
+        for (uint b0 = 0; b0 < nb; b0 += 1024) {   // (ttft-opt) every lane of a simdgroup takes part in hist_add_agg
+            const uint b = b0 + tid;
+            uint w = 0, bin = 0;
+            if (b < nb) {
+                const uint k = okey(sc[b]);
+                if ((k & pmask) == prefix) { w = b < n_bid ? 4u : (n_kv & 3u); bin = (k >> shift) & 255u; }
             }
+            if (agg_hist) hist_add_agg(hist, bin, w, lane);
+            else if (w) atomic_fetch_add_explicit(&hist[bin], w, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {

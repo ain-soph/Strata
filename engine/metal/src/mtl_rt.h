@@ -270,6 +270,19 @@ public:
     // meaningless.  0 = off (index within the call).
     void set_cut_period(int p) { cut_period_ = p > 0 && p <= kMaxCuts ? p : 0; }
     int cut_period() const { return cut_period_; }
+    // ---- GPU-driven rounds (qwen4-fused step 1, STRATA_METAL_CHAIN): command buffers encoded ahead and committed later.
+    // encode_cb: `ds` in concurrent encoders on the main queue, NOT committed; before dispatch waits[k].first the encoder
+    // ends and the buffer waits for the chain event to reach waits[k].second (a new encoder follows).  Returns a retained
+    // token: commit_cb() it, or drop_cb() it (released unused).  cb_wait() blocks until a committed one has completed and
+    // returns its GPU start / end (seconds, the GPU clock) and releases it; cb_done() asks without blocking.
+    void* encode_cb(const std::vector<Dispatch>& ds, const std::vector<std::pair<size_t, uint64_t>>& waits);
+    void commit_cb(void* cb);
+    void drop_cb(void* cb);
+    bool cb_done(void* cb);
+    bool cb_wait(void* cb, double* gpu_start, double* gpu_end);
+    void chain_signal(uint64_t v);       // the chain event's value from the host
+    uint64_t chain_value() const;        // its value now
+
     // One command buffer per `run_cb` call, empty or not: measures commit+wait round trips.
     double run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds = nullptr);
 

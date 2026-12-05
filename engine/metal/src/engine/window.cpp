@@ -54,6 +54,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <signal.h>
 #include <unistd.h>
 #include <map>
+#include <deque>
+#include <atomic>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -983,6 +985,66 @@ private:
     int lchain_ = -1;
     bool chain_ = false;
     mtl::Buffer dout_, dprob_, posv_, dmap_;
+
+    // ---- GPU-driven rounds (qwen4-fused step 1, STRATA_METAL_CHAIN=1; off by default: nothing below runs otherwise).
+    // One command buffer a round: the verify window (its tokens embedded on the GPU, the PLE projections after layer 0
+    // behind an event the host signals once the PLE table rows are in emb_), then on the GPU what the host did between
+    // command buffers (msl/chain.metal: the accepted count with the stop bound, the QSA tail undo, the PLE history, the
+    // draft round's inputs), the MTP draft round, the next round's inputs, and the GDN fold of the kept rows.  The host
+    // encodes the next round's three window sizes while the GPU runs, reads each round's outputs and drafts from a ring
+    // the GPU writes, and commits the size the drafts' probabilities pick before the running buffer ends.
+public:
+    struct GrLimits { bool bound = false; int produced = 0, max_new = 0, hold_n = -1, hold_id = -1; };
+    struct GrAcc { int a = 0, T = 0; int64_t p = 0; int32_t W[3] = {}, out[3] = {}; };
+    struct GrNext { int T = 1; int32_t d[2] = {}; float pr[2] = {}; bool have1 = false; };
+    bool gr_able(std::string& why);
+    bool gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err);
+    bool gr_accept(GrAcc& acc, std::string& err);
+    bool gr_next(float min_p, int cap, GrNext& nx, std::string& err);
+    bool gr_submit(int Tn, const GrLimits& lim, std::string& err);
+    bool gr_end(int32_t* drafts, float* probs, float min_p, std::string& err);
+    uint32_t gr_scan_nf(int Tn) const;   // the rows of the last round's head logits holding a non-finite value (#879's bit test)
+    bool gr_active() const { return gr_live_; }
+    void gr_report(FILE* f);
+    void gr_prewarm();
+private:
+    void gr_init();
+    int lgr_ = -1;
+    bool gr_ready_ = false, gr_live_ = false, gr_t1fold_ = true, gr_nocommit_ = false;
+    mtl::Buffer gctl_, gring_, gchR_;
+    struct GrVar { std::vector<mtl::Dispatch> ds; std::vector<size_t> waits; };
+    std::map<int, GrVar> gvar_;
+    int gr_mq_qa_ = -1, gr_mq_am_ = -1;   // mtp_encode inside a round: its QsaArgs from gctl_ at these offsets
+    GrVar& gr_var(int Tn, int hp, bool sel);
+    void gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp);
+    void* gr_encode(int Tn, int hp, bool sel, uint64_t ev, int pre_fold, int pre_fold_hp);
+    bool gr_sel(int64_t p, int Tn) const { return !(fuse_ && p + Tn <= G_BUD); }
+    void gr_precode();
+    void gr_ple_rows(const int32_t* tok, int n, uint32_t* rows) const;
+    bool gr_gather(int Tn, std::string& err);
+    void gr_mrope_ahead(int64_t p);
+    void gr_reap(bool block);
+    void gr_drop_pre();
+    uint32_t* gr_st() const;
+    // the host's view of the chain
+    int64_t gr_round_ = 0;          // rounds ever run (the ring's tags; never reset, so a new chain cannot read an old tag)
+    uint64_t gr_ev_ = 0;            // the chain event's last value
+    int64_t gr_p_ = 0;              // the current round's first cell
+    int gr_T_ = 0, gr_a_ = 0, gr_hp_ = 0;
+    int32_t gr_W_[3] = {}, gr_out_[3] = {}, gr_nd_[2] = {};
+    bool gr_used_sel_ = false;
+    int64_t gr_mrope_hi_ = 0;
+    void* gr_pre_[4][2] = {};       // the next round's encoded buffers by (T, sel)
+    int64_t gr_pre_round_ = -1;
+    struct GrCb { void* cb; int T; int64_t round; double t_commit; };
+    std::deque<GrCb> gr_fly_;
+    // statistics (STRATA_METAL_CHAIN_PROF=1 prints them at every chain's end; always kept)
+    struct GrStat {
+        int64_t rounds = 0, chains = 0, slow_enc = 0, gaps_n = 0, gap_big = 0;
+        int64_t nT[4] = {};
+        double gpuT[4] = {}, gap_ms = 0, enc_ms = 0, wait_acc_ms = 0, wait_next_ms = 0, gather_ms = 0, sig_after_commit_ms = 0;
+        double last_end = 0, wall_ms = 0;
+    } gstat_;
 };
 
 namespace {
@@ -1614,7 +1676,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const int gi = loop_gi(l);
         // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
         // from the inputs kept per layer (qkvL_ ...)
-        const bool self_commit = ntok == 1;
+        const bool self_commit = ntok == 1 && !gr_nocommit_;   // (a GPU-driven round may fold its one row at its end instead)
         const uint32_t cm = self_commit ? 1u : 0u;
         const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4, o_z = (size_t) gi * MAXT * G_ZV * 4;
         gemv(ds, T(b + "attn_qkv.weight"), XA_, qkvL_, G_CONV, ntok, o_qkv);
@@ -3876,6 +3938,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
                  gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
                  dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
+    if (const char* e = std::getenv("STRATA_METAL_CHAIN"); e != nullptr && std::string(e) == "1") gr_prewarm();
     return true;
 }
 
@@ -4050,27 +4113,32 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.k_layernorm.weight")),
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), dkv(0), dkv(1),
                   dkv(2), dkv(3), mtl::Arg::B(mtail_[0]), mtl::Arg::B(mdead_[0]),
-                  mtl::Arg::B(mpooled_[0]), mtl::Arg::V(qa), mdmrope_ ? mtl::Arg::B(mropeBig_, (size_t) mdphys_ * st_mrope_) : mtl::Arg::B(mrope_)};
+                  mtl::Arg::B(mpooled_[0]), gr_mq_qa_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_qa_) : mtl::Arg::V(qa),
+                  mdmrope_ ? mtl::Arg::B(mropeBig_, (size_t) mdphys_ * st_mrope_) : mtl::Arg::B(mrope_)};
         d.grid[0] = G_QPREP; d.grid[1] = n; d.tg[0] = 256;
         push(ds, d);
     }
     if (!full) return;
     // ---- dense attention over the window of cells up to this one (the draft layer's rule), the output gate, o_proj
     {
-        int* ids = mqids_.as<int>() + (size_t) slot * G_BUD;
-        const int64_t first = std::max<int64_t>(0, cell0 - 2050);
-        for (int64_t c = first; c <= cell0; ++c) ids[c - first] = (int) c;
+        if (gr_mq_qa_ < 0) {   // (a GPU-driven round: chain_ids writes the lists from the round's own cells)
+            int* ids = mqids_.as<int>() + (size_t) slot * G_BUD;
+            const int64_t first = std::max<int64_t>(0, cell0 - 2050);
+            for (int64_t c = first; c <= cell0; ++c) ids[c - first] = (int) c;
+        }
         mtl::Dispatch at;
         at.p = P(lqsa_, "qsa_attn", {}, "qsa_attn");
         at.args = {mtl::Arg::B(qcur_), dkv(0), dkv(1), dkv(2), dkv(3),
-                   mtl::Arg::B(mqids_, (size_t) slot * G_BUD * 4), mtl::Arg::B(part_), mtl::Arg::V(qa)};
+                   mtl::Arg::B(mqids_, (size_t) slot * G_BUD * 4), mtl::Arg::B(part_),
+                   gr_mq_qa_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_qa_) : mtl::Arg::V(qa)};
         at.grid[0] = G_QCHUNKS; at.grid[1] = G_QKV; at.grid[2] = 1; at.tg[0] = 256;
         push(ds, at);
         mtl::Dispatch m;
         m.p = P(lqsa_, "qsa_merge", {}, "qsa_merge");
         QsaArgs am = qa;
         am.n_tok = MAXT;
-        m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
+        m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b),
+                  gr_mq_am_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_am_) : mtl::Arg::V(am)};
         m.grid[0] = G_QH; m.grid[1] = 1; m.tg[0] = 256;
         push(ds, m);
         gm(L + "self_attn.o_proj.weight", XQ_, mbo_, N, 1);
@@ -4309,6 +4377,612 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     }
     if (n_drafts) *n_drafts = n;
     return true;
+}
+
+// ================================================================================================ GPU-driven rounds
+// (qwen4-fused step 1; STRATA_METAL_CHAIN=1 in generate.cpp's decode loops, off by default.)  See the class's comment and
+// msl/chain.metal.  The host's part of a round r, in the order it happens:
+//   gr_accept   spins on the ring until round r's accepted count and outputs are there (its window has ended); advances the
+//               session's token pair (Window::commit) and starts reading the PLE table rows of the next window's first token
+//   gr_next     spins until draft 0 (and draft 1 when the window rule needs it) is there; reads ahead their PLE rows; the size
+//   gr_submit   commits round r + 1's buffer (encoded during round r), puts the PLE rows in emb_, signals the event that
+//               round r + 1 waits for after its layer 0, and encodes round r + 2's candidates
+//   gr_end      waits for the buffers in flight and hands the state back to the host path (pend_fold_ 0, hp_, last_*)
+namespace {
+constexpr size_t CS_QA = 0, CS_QM = 768, CS_GRID = 1024, CS_MC = 1280, CS_MA = 1792, CS_MS = 2304, CS_GDN = 2816, CS_ST = 3072, CS_BYTES = 4096;
+enum : int { ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_BOUND = 10, ST_PRODUCED = 11, ST_MAXNEW = 12,
+             ST_HOLDN = 13, ST_HOLDID = 14, ST_NEOS = 15, ST_EOS = 16, ST_MAXC = 32, ST_EPS = 33, ST_HK = 34, ST_HV = 35, ST_CH = 36,
+             ST_MAXT = 37, ST_NEXTP = 38 };
+constexpr int RING_WORDS = 16;
+struct GrEmbArgs { uint32_t n, row_bytes, j; };
+inline uint64_t ring_load(const mtl::Buffer& ring, int64_t round, int k) {
+    const uint64_t* w = (const uint64_t*) ring.ptr + (size_t) (round & 3) * RING_WORDS + (size_t) k;
+    return __atomic_load_n(w, __ATOMIC_ACQUIRE);
+}
+inline bool ring_has(uint64_t v, int64_t round) { return (uint32_t) (v >> 32) == (uint32_t) (round + 1); }
+}  // namespace
+
+uint32_t* Window::gr_st() const { return (uint32_t*) (gctl_.as<uint8_t>() + CS_ST); }
+
+bool Window::gr_able(std::string& why) {
+    if (cx_ == nullptr) why = "the decode window is not up";
+    else if (!mtp_on_ || !chain_) why = "no MTP draft round in one command buffer (STRATA_METAL_MTP_CHAIN, the embedding type)";
+    else if (stream_) why = "SSD streaming of the experts";
+    else if (lp_ != nullptr) why = "the looped core (--loop-adapter)";
+    else if (taps_on_) why = "DFlash2 taps";
+    else if (samp_on_) why = "a sampled head";
+    else if (max_t_ < 3) why = "windows below 3 tokens (--spec 3)";
+    else if (logpos_ != nullptr) why = "STRATA_METAL_LOGPOS";
+    else return true;
+    return false;
+}
+
+// the PLE table rows of the next window's tokens tok[0..n): each row's n-gram from the session's token pair as it stands after
+// the current round's commit, advanced through the tokens before it (Window::run's rule)
+void Window::gr_ple_rows(const int32_t* tok, int n, uint32_t* rows) const {
+    int32_t prev[2] = {ss_->ple_prev[0], ss_->ple_prev[1]};
+    for (int t = 0; t < n; ++t) {
+        strata::kernels::ngram_rows(&tok[t], prev, 1, main_ss_->ple.consts, rows + (size_t) t * strata::kernels::PLE_N_HEADS);
+        prev[0] = prev[1];
+        prev[1] = tok[t];
+    }
+}
+
+bool Window::gr_gather(int Tn, std::string& err) {
+    if (!ple_on_) return true;
+    uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
+    gr_ple_rows(gr_W_, Tn, rows);
+    return main_ss_->ple.table->gather_batch(rows, (size_t) Tn, emb_.as<float>(), err);
+}
+
+void Window::gr_mrope_ahead(int64_t p) {
+    if (!mrope_on()) return;
+    if (p + 16 <= gr_mrope_hi_) return;
+    const int64_t from = std::max<int64_t>(gr_mrope_hi_, p);
+    mrope_sync(from, 256);   // (rows the GPU may be reading get the same values again)
+    gr_mrope_hi_ = from + 256;
+}
+
+// the fold of the round's kept rows at its end: Window::fold with the window's own size and commit = 0x100 | (a + 1) from gctl_
+// (gdn.metal: bitwise the commit of an (a + 1)-token step), reading the history parity hp and writing the other
+void Window::gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp) {
+    nb_ = false;
+    for (const auto& [gi, l] : gdn_slots()) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4, o_z = (size_t) gi * MAXT * G_ZV * 4;
+        mtl::Dispatch d;
+        d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, Tn), "gdn_step#" + std::to_string(Tn));
+        d.args = {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
+                  mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
+                  mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset), mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset),
+                  mtl::Arg::B(W_, T(b + "ssm_a").offset), mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset),
+                  mtl::Arg::B(ydump_), mtl::Arg::B(gctl_, CS_GDN), mtl::Arg::B(ghist_[1 - hp][(size_t) gi])};
+        d.grid[0] = G_HV;
+        d.tg[0] = 512;
+        push(ds, d);
+        nb_ = true;   // the folds of the layers are independent
+    }
+    nb_ = false;
+}
+
+// one round's dispatch list for window size Tn, history parity hp and the QSA selection on/off (cached: only buffers and
+// gctl_ offsets in it, no position)
+Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
+    const int key = ((Tn * 2 + hp) * 2 + (sel ? 1 : 0)) * 2 + (mrope_on() ? 1 : 0);
+    auto it = gvar_.find(key);
+    if (it != gvar_.end()) return it->second;
+    GrVar& v = gvar_[key];
+    std::vector<mtl::Dispatch>& ds = v.ds;
+    const int hp_save = hp_;
+    hp_ = hp;
+    // layer() decides the selection from the position (pos0 + T > the budget); the real positions come from gctl_
+    const int64_t pos0 = sel ? (int64_t) G_BUD : 0;
+    std::vector<std::pair<int, int>> rec;
+    rec_ = &rec;
+    f16_enc_ = metal_f16() && !stream_ && !rows_;
+    win_head_ = true;
+    gr_nocommit_ = gr_t1fold_;
+    nb_ = false;
+    const gguf::Tensor& te = T("token_embd.weight");
+    const uint32_t rb = (uint32_t) ref::row_bytes(te.type, N);
+    const std::string efn = "mtp_embed_" + std::to_string(te.type);
+    auto embed = [&](const mtl::Buffer& tok, size_t tok_off, uint32_t j, const mtl::Buffer& y, size_t y_off) {
+        mtl::Dispatch d;
+        d.p = P(lchain_, efn, {}, efn);
+        GrEmbArgs ea{(uint32_t) N, rb, j};
+        d.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(tok, tok_off), mtl::Arg::B(posv_), mtl::Arg::B(y, y_off), mtl::Arg::V(ea)};
+        d.tg[0] = 256;
+        push(ds, d);
+    };
+    // ---- the window's token rows, broadcast to the streams (Window::run's host dequant; mtp_embed is that bit for bit, checked at load)
+    for (int t = 0; t < Tn; ++t)
+        for (int c = 0; c < HC; ++c) {
+            embed(gctl_, CS_ST + 4 * ST_W, (uint32_t) t, R_, ((size_t) t * HC + c) * N * 4);
+            nb_ = true;
+        }
+    nb_ = false;
+    cur_inj_ = 0;
+    layer(ds, 0, Tn, pos0);
+    if (ple_on_) {
+        // the PLE projections after layer 0 (they read only emb_; Window::run has them first): the host's table rows arrive meanwhile
+        v.waits.push_back(ds.size());
+        xprep(ds, emb_, XE_, N);
+        gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
+        nb_ = true;
+        gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
+        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
+        GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
+        mtl::Dispatch d1;
+        d1.p = P(lib_, k_norm(), {}, k_norm());
+        d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
+                   mtl::Arg::V(a)};
+        d1.grid[0] = HC;
+        d1.grid[1] = Tn;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
+        auto off = [&](const char* n) { return T(n).offset; };
+        mtl::Dispatch g1, g2, g3, g4;
+        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
+        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
+        g1.grid[0] = HC; g1.grid[1] = Tn; g1.tg[0] = 256;
+        push(ds, g1);
+        g2.p = g1.p;
+        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
+        g2.grid[0] = HC; g2.grid[1] = Tn; g2.tg[0] = 256;
+        nb_ = true;
+        push(ds, g2);
+        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
+        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+                   mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
+        g3.grid[0] = HC; g3.grid[1] = Tn; g3.tg[0] = 256;
+        push(ds, g3);
+        g4.p = P(lple_, "ple_conv_add", {}, "ple_conv_add");
+        g4.args = {mtl::Arg::B(pleHist_), mtl::Arg::B(normW_), kw_arg(), mtl::Arg::B(gated_), mtl::Arg::B(R_), mtl::Arg::V(pa)};
+        g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
+        push(ds, g4);
+    }
+    loop_layers(ds, Tn, pos0);
+    gr_read(ds, "output_hc", true, XA_, true, Tn);
+    gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
+    {
+        ArgArgs a{(uint32_t) n_vocab_, 120};
+        mtl::Dispatch d1, d2;
+        d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+        d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+        d1.grid[0] = 120;
+        d1.grid[1] = Tn;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+        d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+        d2.grid[0] = Tn;
+        d2.tg[0] = 256;
+        push(ds, d2);
+    }
+    rec_ = nullptr;
+    f16_enc_ = false;
+    gr_nocommit_ = false;
+    hp_ = hp_save;
+    // the window's QSA arguments from gctl_ (Window::run patches them inline per window): kind 0 the window's, 1 the merge's
+    // plane stride, 2 the score (its grid from gctl_ too)
+    for (const auto& [i, kind] : rec) {
+        mtl::Dispatch& d = ds[(size_t) i];
+        mtl::Arg* qa = nullptr;
+        for (auto& g : d.args)
+            if (!g.bytes.empty()) qa = &g;
+        *qa = mtl::Arg::B(gctl_, kind == 1 ? CS_QM : CS_QA + 256 * (size_t) (Tn - 1));
+        if (kind == 2) {
+            d.indirect = &gctl_;
+            d.ind_off = CS_GRID + 16 * (size_t) (Tn - 1);
+        }
+    }
+    // ---- the host's turn, on the GPU (msl/chain.metal)
+    auto one = [&](const char* fn, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
+        mtl::Dispatch d;
+        d.p = P(lgr_, fn, {}, fn);
+        d.args = std::move(args);
+        d.grid[0] = gx;
+        d.grid[1] = gy;
+        d.tg[0] = tg;
+        push(ds, d);
+    };
+    struct U1 { uint32_t v; };
+    struct U2 { uint32_t a, b; };
+    one("chain_accept", {mtl::Arg::B(gctl_), mtl::Arg::B(tokout_), mtl::Arg::B(gring_), mtl::Arg::V(U1{(uint32_t) Tn})}, 1, 1, 32);
+    one("chain_ids", {mtl::Arg::B(gctl_), mtl::Arg::B(mqids_), mtl::Arg::V(U2{(uint32_t) G_BUD, 2050u})}, (G_BUD + 255) / 256, 2, 256);   // (mtp_encode: 2050)
+    if (qsa_undo_ && Tn > 1)
+        for (int qi = 0; qi < (int) tail_.size(); ++qi) {
+            nb_ = true;
+            one("chain_undo", {mtl::Arg::B(gctl_), mtl::Arg::B(tail_[(size_t) qi]), mtl::Arg::B(undo_, (size_t) qi * MAXT * G_ID * 4),
+                               mtl::Arg::V(U2{(uint32_t) Tn, (uint32_t) G_ID})}, (G_ID + 255) / 256, 1, 256);
+        }
+    if (ple_on_) {
+        nb_ = true;
+        one("chain_ple_hist", {mtl::Arg::B(gctl_), mtl::Arg::B(pleHist_), mtl::Arg::B(normW_),
+                               mtl::Arg::V(U2{(uint32_t) strata::kernels::NG_HIST, (uint32_t) strata::kernels::NG_HC_DIM})},
+            (strata::kernels::NG_HC_DIM + 255) / 256, 1, 256);
+    }
+    nb_ = true;
+    one("chain_rowcopy", {mtl::Arg::B(gctl_), mtl::Arg::B(R_), mtl::Arg::B(gchR_), mtl::Arg::V(U1{(uint32_t) (HC * N)})}, (HC * N + 255) / 256, 1, 256);
+    // the draft round's embedding rows (Window::mtp_draft: the catch-up's at memb_ rows 0..T-2, draft 0's input here at row MAXT-1)
+    for (int i = 0; i + 1 < Tn; ++i) {
+        nb_ = true;
+        embed(gctl_, CS_ST + 4 * ST_OUT, (uint32_t) i, memb_, (size_t) i * N * 4);
+    }
+    nb_ = true;
+    embed(gctl_, CS_ST + 4 * ST_TOKA, 0, memb_, (size_t) (MAXT - 1) * N * 4);
+    // ---- the MTP draft round (Window::mtp_draft's chained round): the catch-up covers rows 0..T-2 whatever a is - a row past a
+    // writes a draft-layer cell that draft 0 or draft 1 writes again before anything reads it; draft 0 from row a (chain_rowcopy)
+    nb_ = false;
+    if (Tn > 1) {
+        gr_mq_qa_ = (int) (CS_MC + 256 * (size_t) (Tn - 2));
+        gr_mq_am_ = -1;
+        mtp_encode(ds, R_, 0, Tn - 1, nullptr, 0, false, 0, 0);
+    }
+    gr_mq_qa_ = (int) CS_MA;
+    gr_mq_am_ = (int) (CS_MA + 256);
+    mtp_encode(ds, gchR_, 0, 1, nullptr, 0, true, MAXT - 1, 0);
+    mtp_pick(ds, 0, true);
+    one("chain_mark", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(dprob_), mtl::Arg::B(gring_), mtl::Arg::V(U1{0})}, 1, 1, 32);
+    gr_mq_qa_ = (int) CS_MS;
+    gr_mq_am_ = (int) (CS_MS + 256);
+    mtp_encode(ds, mR_, 0, 1, nullptr, 0, true, 0, 1);
+    mtp_pick(ds, 1, false);
+    one("chain_mark", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(dprob_), mtl::Arg::B(gring_), mtl::Arg::V(U1{1})}, 1, 1, 32);
+    gr_mq_qa_ = gr_mq_am_ = -1;
+    one("chain_next", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(gring_)}, 1, 1, 32);
+    // ---- the GDN fold of the kept rows: the tail the next round's buffer is committed behind
+    if (Tn > 1 || gr_t1fold_) gr_fold(ds, Tn, hp);
+    return v;
+}
+
+void* Window::gr_encode(int Tn, int hp, bool sel, uint64_t ev, int pre_fold, int pre_fold_hp) {
+    GrVar& v = gr_var(Tn, hp, sel);
+    std::vector<std::pair<size_t, uint64_t>> w;
+    if (pre_fold > 0) {   // the host path's last commit's fold first (Window::run does it at a window's start)
+        std::vector<mtl::Dispatch> ds;
+        nb_ = false;
+        fold(ds, pre_fold, pre_fold_hp);
+        const size_t k = ds.size();
+        ds.insert(ds.end(), v.ds.begin(), v.ds.end());
+        ds[k].barrier = true;
+        for (size_t i : v.waits) w.push_back({i + k, ev});
+        return cx_->encode_cb(ds, w);
+    }
+    for (size_t i : v.waits) w.push_back({i, ev});
+    return cx_->encode_cb(v.ds, w);
+}
+
+void Window::gr_drop_pre() {
+    for (auto& r : gr_pre_)
+        for (void*& cb : r) {
+            if (cb) cx_->drop_cb(cb);
+            cb = nullptr;
+        }
+    gr_pre_round_ = -1;
+}
+
+// round gr_round_ + 1's candidates: every window size, and both QSA selections when the size's window may start on either side of
+// the budget
+void Window::gr_precode() {
+    gr_drop_pre();
+    const double t0 = now_ms();
+    for (int Tn = 1; Tn <= 3; ++Tn) {
+        const bool s_lo = gr_sel(gr_p_ + 1, Tn), s_hi = gr_sel(gr_p_ + gr_T_, Tn);
+        for (int s = 0; s < 2; ++s)
+            if ((s == 1) == s_lo || (s == 1) == s_hi) gr_pre_[Tn][s] = gr_encode(Tn, gr_hp_ ^ 1, s == 1, gr_ev_ + 1, 0, 0);
+    }
+    gr_pre_round_ = gr_round_ + 1;
+    gstat_.enc_ms += now_ms() - t0;
+}
+
+void Window::gr_reap(bool block) {
+    while (!gr_fly_.empty() && (block || cx_->cb_done(gr_fly_.front().cb))) {
+        GrCb c = gr_fly_.front();
+        gr_fly_.pop_front();
+        double s = 0, e = 0;
+        if (!cx_->cb_wait(c.cb, &s, &e)) continue;
+        if (c.T >= 1 && c.T <= 3) { ++gstat_.nT[c.T]; gstat_.gpuT[c.T] += 1000.0 * (e - s); }
+        if (gstat_.last_end > 0) {
+            const double g = 1000.0 * (s - gstat_.last_end);
+            gstat_.gap_ms += g;
+            ++gstat_.gaps_n;
+            if (g > 0.05) ++gstat_.gap_big;
+        }
+        gstat_.last_end = e;
+    }
+}
+
+void Window::gr_init() {
+    if (gr_ready_) return;
+    lgr_ = cx_->compile({engine_msl_dir() + "/chain.metal"}, "#define NO_GGML_COMMON 1\n");
+    gctl_ = cx_->alloc(CS_BYTES);
+    gring_ = cx_->alloc(8 * 4 * RING_WORDS);
+    gchR_ = cx_->alloc(4 * (size_t) HC * N);
+    const char* e = std::getenv("STRATA_METAL_CHAIN_T1FOLD");
+    gr_t1fold_ = !(e && std::string(e) == "0");
+    uint32_t* st = gr_st();
+    st[ST_MAXC] = (uint32_t) max_cells_;
+    std::memcpy(&st[ST_EPS], &eps_, 4);
+    st[ST_HK] = G_HK;
+    st[ST_HV] = G_HV;
+    st[ST_CH] = G_CONV;
+    st[ST_MAXT] = MAXT;
+    gr_ready_ = true;
+    std::fprintf(stderr, "strata metal: GPU-driven decode rounds on (STRATA_METAL_CHAIN; one-row windows fold %s)\n",
+                 gr_t1fold_ ? "at the round's end" : "in the step");
+}
+
+// STRATA_METAL_CHAIN=1: the rounds' dispatch lists (and the pipelines they compile) built at load, not in the first request
+void Window::gr_prewarm() {
+    std::string why;
+    if (!gr_able(why)) return;
+    const double t0 = now_ms();
+    gr_init();
+    for (int Tn = 1; Tn <= 3; ++Tn)
+        for (int hp = 0; hp < 2; ++hp)
+            for (int sel = 0; sel < 2; ++sel) gr_var(Tn, hp, sel == 1);
+    std::fprintf(stderr, "strata metal: GPU-driven rounds: 12 round lists built in %.0f ms\n", now_ms() - t0);
+}
+
+bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err) {
+    if (gr_live_) { err = "metal chain: a chain is already running"; return false; }
+    if (!gr_able(err)) return false;
+    if (Tn < 1 || Tn > 3 || p + Tn + 8 >= max_cells_) { err = "metal chain: window out of range"; return false; }
+    gr_init();
+    if (active_ != 0) activate(0);
+    const bool sel = gr_sel(p, Tn);
+    if (!sel && qdirty_) {   // (Window::run: the identity cell list after a window that selected)
+        for (int t = 0; t < MAXT; ++t)
+            for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
+        qdirty_ = false;
+    }
+    uint32_t* st = gr_st();
+    st[ST_P] = (uint32_t) p;
+    st[ST_ROUND] = (uint32_t) gr_round_;
+    for (int t = 0; t < 3; ++t) st[ST_W + t] = (uint32_t) (t < Tn ? W[t] : 0);
+    st[ST_NEOS] = (uint32_t) std::min(n_eos, 16);
+    for (int k = 0; k < 16; ++k) st[ST_EOS + k] = k < n_eos ? (uint32_t) eos[k] : 0xFFFFFFFFu;
+    st[ST_BOUND] = lim.bound ? 1u : 0u;
+    st[ST_PRODUCED] = (uint32_t) lim.produced;
+    st[ST_MAXNEW] = (uint32_t) lim.max_new;
+    st[ST_HOLDN] = (uint32_t) lim.hold_n;
+    st[ST_HOLDID] = (uint32_t) lim.hold_id;
+    // the first round's positions (chain_next writes the later ones)
+    auto qa = [&](size_t off, uint32_t pos, uint32_t n) {
+        QsaArgs a{pos, 0, (uint32_t) max_cells_, n, eps_};
+        std::memcpy(gctl_.as<uint8_t>() + off, &a, sizeof a);
+    };
+    for (int t = 1; t <= 3; ++t) {
+        qa(CS_QA + 256 * (size_t) (t - 1), (uint32_t) p, (uint32_t) t);
+        uint32_t* g = (uint32_t*) (gctl_.as<uint8_t>() + CS_GRID + 16 * (size_t) (t - 1));
+        g[0] = (uint32_t) (((p + t) / 4 + 1 + 7) / 8);
+        g[1] = (uint32_t) t;
+        g[2] = 1;
+    }
+    qa(CS_QM, (uint32_t) p, MAXT);
+    qa(CS_MC, (uint32_t) p, 1);
+    qa(CS_MC + 256, (uint32_t) p, 2);
+    gr_p_ = p;
+    gr_T_ = Tn;
+    for (int t = 0; t < 3; ++t) gr_W_[t] = t < Tn ? W[t] : 0;
+    gr_hp_ = hp_;
+    gr_mrope_hi_ = 0;
+    gr_mrope_ahead(p);
+    if (!gr_gather(Tn, err)) return false;
+    cx_->chain_signal(++gr_ev_);
+    void* cb = gr_encode(Tn, gr_hp_, sel, gr_ev_, pend_fold_, 1 - hp_);
+    pend_fold_ = 0;
+    cx_->commit_cb(cb);
+    gr_fly_.push_back({cb, Tn, gr_round_, now_ms()});
+    gr_live_ = true;
+    gr_used_sel_ = sel;
+    gstat_.last_end = 0;
+    ++gstat_.chains;
+    gstat_.wall_ms -= now_ms();
+    gr_precode();
+    return true;
+}
+
+namespace {
+// spin until the ring word `k` of `round` carries the round's tag; false after a long silence or when every buffer in flight has
+// completed without writing it (a GPU error)
+template <class Done>
+bool ring_spin(const mtl::Buffer& ring, int64_t round, int k, uint64_t& v, Done all_done) {
+    const double t0 = now_ms();
+    for (uint64_t n = 0;; ++n) {
+        v = ring_load(ring, round, k);
+        if (ring_has(v, round)) return true;
+        if ((n & 4095) == 4095) {
+            if (all_done()) {
+                v = ring_load(ring, round, k);
+                return ring_has(v, round);
+            }
+            if (now_ms() - t0 > 60000.0) return false;
+        }
+    }
+}
+}  // namespace
+
+bool Window::gr_accept(GrAcc& acc, std::string& err) {
+    const double t0 = now_ms();
+    auto done = [&] { return gr_fly_.empty() || cx_->cb_done(gr_fly_.back().cb); };
+    uint64_t v = 0;
+    if (!ring_spin(gring_, gr_round_, 0, v, done)) { err = "metal chain: a round's accepted count never came (the GPU failed?)"; return false; }
+    const int a = (int) (uint32_t) v;
+    for (int t = 0; t < 3; ++t) {
+        uint64_t o = 0;
+        if (!ring_spin(gring_, gr_round_, 1 + t, o, done)) { err = "metal chain: a round's outputs never came"; return false; }
+        gr_out_[t] = (int32_t) (uint32_t) o;
+    }
+    gstat_.wait_acc_ms += now_ms() - t0;
+    int a0 = 0;   // the host's own prefix (the GPU's count is it, or less under the stop bound)
+    while (a0 + 1 < gr_T_ && gr_W_[a0 + 1] == gr_out_[a0]) ++a0;
+    if (a < 0 || a > a0) { err = "metal chain: the GPU's accepted count disagrees with its outputs"; return false; }
+    gr_a_ = a;
+    // the session's token pair (Window::commit)
+    for (int t = 0; t <= a; ++t) {
+        ss_->ple_prev[0] = ss_->ple_prev[1];
+        ss_->ple_prev[1] = gr_W_[t];
+    }
+    if (ple_on_) {   // the next window's first token is out[a]: its table rows are read from now on
+        uint32_t rows[strata::kernels::PLE_N_HEADS];
+        gr_ple_rows(&gr_out_[a], 1, rows);
+        main_ss_->ple.table->prefetch_rows(rows);
+    }
+    acc.a = a;
+    acc.T = gr_T_;
+    acc.p = gr_p_;
+    for (int t = 0; t < 3; ++t) { acc.W[t] = gr_W_[t]; acc.out[t] = gr_out_[t]; }
+    ++gstat_.rounds;
+    return true;
+}
+
+bool Window::gr_next(float min_p, int cap, GrNext& nx, std::string& err) {
+    const double t0 = now_ms();
+    auto done = [&] { return gr_fly_.empty() || cx_->cb_done(gr_fly_.back().cb); };
+    uint64_t v0 = 0, v1 = 0;
+    if (!ring_spin(gring_, gr_round_, 4, v0, done) || !ring_spin(gring_, gr_round_, 5, v1, done)) {
+        err = "metal chain: draft 0 never came";
+        return false;
+    }
+    nx.d[0] = (int32_t) (uint32_t) v0;
+    const uint32_t b0 = (uint32_t) v1;
+    std::memcpy(&nx.pr[0], &b0, 4);
+    nx.have1 = false;
+    int32_t nt[3] = {gr_out_[gr_a_], nx.d[0], 0};
+    uint32_t rows[3 * strata::kernels::PLE_N_HEADS];
+    // spec/window_rule.hpp choose_window: T = 1 + the leading drafts at or above min_p (cap = the MTP's window); min_p 0: the cap
+    int T = 1;
+    const bool want1 = cap >= 2 && (min_p <= 0.0f || nx.pr[0] >= min_p);
+    if (want1) {
+        T = 2;
+        if (ple_on_) {
+            gr_ple_rows(nt, 2, rows);
+            main_ss_->ple.table->prefetch_rows(rows + strata::kernels::PLE_N_HEADS);
+        }
+        if (cap >= 3) {
+            if (!ring_spin(gring_, gr_round_, 6, v0, done) || !ring_spin(gring_, gr_round_, 7, v1, done)) {
+                err = "metal chain: draft 1 never came";
+                return false;
+            }
+            nx.d[1] = (int32_t) (uint32_t) v0;
+            const uint32_t b1 = (uint32_t) v1;
+            std::memcpy(&nx.pr[1], &b1, 4);
+            nx.have1 = true;
+            if (min_p <= 0.0f || nx.pr[1] >= min_p) {
+                T = 3;
+                nt[2] = nx.d[1];
+                if (ple_on_) {
+                    gr_ple_rows(nt, 3, rows);
+                    main_ss_->ple.table->prefetch_rows(rows + 2 * strata::kernels::PLE_N_HEADS);
+                }
+            }
+        }
+    }
+    nx.T = T;
+    gr_nd_[0] = nx.d[0];
+    gr_nd_[1] = nx.have1 ? nx.d[1] : 0;
+    gstat_.wait_next_ms += now_ms() - t0;
+    return true;
+}
+
+bool Window::gr_submit(int Tn, const GrLimits& lim, std::string& err) {
+    if (!gr_live_) { err = "metal chain: no chain"; return false; }
+    const int64_t pn = gr_p_ + gr_a_ + 1;
+    if (Tn < 1 || Tn > 3 || pn + Tn + 8 >= max_cells_) { err = "metal chain: window out of range"; return false; }
+    const bool sel = gr_sel(pn, Tn);
+    void* cb = nullptr;
+    if (gr_pre_round_ == gr_round_ + 1) std::swap(cb, gr_pre_[Tn][sel ? 1 : 0]);
+    if (cb == nullptr) {
+        ++gstat_.slow_enc;
+        cb = gr_encode(Tn, gr_hp_ ^ 1, sel, gr_ev_ + 1, 0, 0);
+    }
+    uint32_t* st = gr_st();   // (read only by the next round's chain_accept)
+    st[ST_BOUND] = lim.bound ? 1u : 0u;
+    st[ST_PRODUCED] = (uint32_t) lim.produced;
+    st[ST_MAXNEW] = (uint32_t) lim.max_new;
+    st[ST_HOLDN] = (uint32_t) lim.hold_n;
+    st[ST_HOLDID] = (uint32_t) lim.hold_id;
+    gr_mrope_ahead(pn);
+    const double tc = now_ms();
+    cx_->commit_cb(cb);
+    ++gr_round_;
+    gr_fly_.push_back({cb, Tn, gr_round_, tc});
+    gr_p_ = pn;
+    gr_T_ = Tn;
+    gr_W_[0] = gr_out_[gr_a_];
+    gr_W_[1] = gr_nd_[0];
+    gr_W_[2] = gr_nd_[1];
+    gr_hp_ ^= 1;
+    gr_used_sel_ = gr_used_sel_ || sel;
+    const double tg = now_ms();
+    if (!gr_gather(Tn, err)) return false;
+    gstat_.gather_ms += now_ms() - tg;
+    cx_->chain_signal(++gr_ev_);
+    gstat_.sig_after_commit_ms += now_ms() - tc;
+    gr_precode();
+    gr_reap(false);
+    return true;
+}
+
+bool Window::gr_end(int32_t* drafts, float* probs, float min_p, std::string& err) {
+    (void) err;
+    gr_drop_pre();
+    gr_reap(true);
+    if (!gr_live_) return true;
+    gstat_.wall_ms += now_ms();
+    // the host path goes on from the last round's end: its fold is done, its history parity committed, its rows the last window
+    hp_ = gr_hp_ ^ 1;
+    pend_fold_ = 0;
+    last_T_ = gr_T_;
+    last_pos0_ = gr_p_;
+    for (int t = 0; t < MAXT; ++t) last_tokens_[t] = t < 3 ? gr_W_[t] : 0;
+    last_head_ = true;
+    head_rows_ = gr_T_;
+    if (gr_used_sel_) qdirty_ = true;
+    // the last round's drafts as Window::mtp_draft hands them over (MtpDrafter::draft zero-fills past the first below min_p)
+    int n = 0;
+    for (int j = 0; j < 2; ++j) {
+        drafts[j] = dout_.as<int32_t>()[j];
+        probs[j] = dprob_.as<float>()[j];
+        ++n;
+        if (min_p > 0.0f && probs[j] < min_p) break;
+    }
+    for (int j = n; j < 2; ++j) { drafts[j] = 0; probs[j] = 0.0f; }
+    ++gr_round_;   // (the ring's tags of the next chain start past this one's)
+    gr_live_ = false;
+    static const bool prof = std::getenv("STRATA_METAL_CHAIN_PROF") != nullptr;
+    if (prof) gr_report(stderr);
+    return true;
+}
+
+uint32_t Window::gr_scan_nf(int Tn) const {
+    uint32_t mask = 0;
+    for (int t = 0; t < Tn; ++t) {
+        const uint32_t* u = (const uint32_t*) (lm_.as<float>() + (size_t) t * (size_t) n_vocab_);
+        for (int64_t i0 = 0; i0 < n_vocab_; i0 += 4096) {
+            const int64_t i1 = std::min<int64_t>(i0 + 4096, n_vocab_);
+            uint32_t hit = 0;
+            for (int64_t i = i0; i < i1; ++i) hit |= (uint32_t) ((u[i] & 0x7f800000u) == 0x7f800000u);
+            if (hit) { mask |= 1u << t; break; }
+        }
+    }
+    return mask;
+}
+
+void Window::gr_report(FILE* f) {
+    const GrStat& s = gstat_;
+    const double r = s.rounds > 0 ? (double) s.rounds : 1.0;
+    std::fprintf(f, "strata metal chain: %lld chains, %lld rounds (T1 %lld, T2 %lld, T3 %lld), %.3f ms a round of wall time\n",
+                 (long long) s.chains, (long long) s.rounds, (long long) s.nT[1], (long long) s.nT[2], (long long) s.nT[3], s.wall_ms / r);
+    std::fprintf(f, "strata metal chain: GPU per buffer T1 %.3f  T2 %.3f  T3 %.3f ms; gap between buffers %.4f ms (%lld of %lld over 0.05 ms)\n",
+                 s.nT[1] ? s.gpuT[1] / s.nT[1] : 0.0, s.nT[2] ? s.gpuT[2] / s.nT[2] : 0.0, s.nT[3] ? s.gpuT[3] / s.nT[3] : 0.0,
+                 s.gaps_n ? s.gap_ms / s.gaps_n : 0.0, (long long) s.gap_big, (long long) s.gaps_n);
+    std::fprintf(f, "strata metal chain: host per round: encode %.3f, wait for the outputs %.3f, for the drafts %.3f, PLE gather %.3f, "
+                    "commit -> signal %.3f ms; %lld buffers encoded late\n",
+                 s.enc_ms / r, s.wait_acc_ms / r, s.wait_next_ms / r, s.gather_ms / r, s.sig_after_commit_ms / r, (long long) s.slow_enc);
 }
 
 bool Window::copy_logits(int t, float* host) const {
@@ -5162,6 +5836,44 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
     g_window->prof_add(true, now_ms() - t0);
     return ok;
 }
+
+// GPU-driven decode rounds (STRATA_METAL_CHAIN=1, generate.cpp's decode loops): Window::gr_*
+bool chain_able(std::string& why) {
+    if (g_window == nullptr) { why = "no decode window"; return false; }
+    return g_window->gr_able(why);
+}
+bool chain_begin(const int32_t* W, int T, int64_t p, bool bound, int produced, int max_new, int hold_n, int hold_id,
+                 const int64_t* eos, int n_eos, std::string& err) {
+    if (g_window == nullptr) { err = "metal chain: no decode window"; return false; }
+    Window::GrLimits l;
+    l.bound = bound; l.produced = produced; l.max_new = max_new; l.hold_n = hold_n; l.hold_id = hold_id;
+    return g_window->gr_begin(W, T, p, l, eos, n_eos, err);
+}
+bool chain_accept(int* a, int32_t* out3, std::string& err) {
+    Window::GrAcc acc;
+    if (!g_window->gr_accept(acc, err)) return false;
+    *a = acc.a;
+    for (int t = 0; t < 3; ++t) out3[t] = acc.out[t];
+    return true;
+}
+bool chain_next(float min_p, int cap, int* T_next, int32_t* d2, std::string& err) {
+    Window::GrNext nx;
+    if (!g_window->gr_next(min_p, cap, nx, err)) return false;
+    *T_next = nx.T;
+    d2[0] = nx.d[0];
+    d2[1] = nx.have1 ? nx.d[1] : 0;
+    return true;
+}
+bool chain_submit(int T, bool bound, int produced, int max_new, int hold_n, int hold_id, std::string& err) {
+    Window::GrLimits l;
+    l.bound = bound; l.produced = produced; l.max_new = max_new; l.hold_n = hold_n; l.hold_id = hold_id;
+    return g_window->gr_submit(T, l, err);
+}
+bool chain_end(int32_t* drafts2, float* probs2, float min_p, std::string& err) {
+    return g_window == nullptr || g_window->gr_end(drafts2, probs2, min_p, err);
+}
+uint32_t chain_nonfinite(int T) { return g_window->gr_scan_nf(T); }
+void chain_report() { if (g_window != nullptr) g_window->gr_report(stderr); }
 
 #include "prompt_chain.inc"
 #include "loop.inc"

@@ -233,6 +233,16 @@ bool window_batch_mtp_on();
 // row0; queued, run by window_batch_drafts_run (with the commits' folds).  set = -1: the main sequence's draft K/V (admission)
 bool window_batch_draft_add(int slot, int row0, const int32_t* tokens, int64_t p, int a, int max_steps, std::string& err);
 bool window_batch_drafts_run(int32_t* drafts, float* probs, int* n_drafts, float min_p, std::string& err);
+// GPU-driven decode rounds (qwen4-fused step 1; STRATA_METAL_CHAIN=1, off by default): window.cpp Window::gr_*
+bool chain_able(std::string& why);
+bool chain_begin(const int32_t* W, int T, int64_t p, bool bound, int produced, int max_new, int hold_n, int hold_id,
+                 const int64_t* eos, int n_eos, std::string& err);
+bool chain_accept(int* a, int32_t* out3, std::string& err);
+bool chain_next(float min_p, int cap, int* T_next, int32_t* d2, std::string& err);
+bool chain_submit(int T, bool bound, int produced, int max_new, int hold_n, int hold_id, std::string& err);
+bool chain_end(int32_t* drafts2, float* probs2, float min_p, std::string& err);
+uint32_t chain_nonfinite(int T);
+void chain_report();
 }
 #endif
 
@@ -23650,7 +23660,131 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+#if defined(STRATA_GPU_METAL)
+            // STRATA_METAL_CHAIN=1 (qwen4-fused step 1, off by default): this request's decode rounds GPU-driven (window.cpp
+            // Window::gr_*; the CLI loop's comment).  A greedy MTP request with none of the per-round host features below; it starts
+            // after the first window, and the rows each round commits, prints and bounds (serve_stop_bound / the hold) are this
+            // loop's.  STOP is seen before the next round is committed: the round in flight completes, as here (Metal commits every
+            // window); nothing past it is queued.  Inside a chain the window sizes follow the min-p rule alone (no suffix lookups,
+            // no cost-table exploration).
+            static const bool chain_env = [] { const char* e = std::getenv("STRATA_METAL_CHAIN"); return e != nullptr && std::string(e) == "1"; }();
+            const bool req_chain = [&] {
+                if (!chain_env) return false;
+                std::string why;
+                if (!use_mtp || req_df2) why = "no MTP drafter";
+                else if (gated_proposal) why = "probabilistic drafts";
+                else if (!req_sp.greedy || hist_n > 0 || !req_bias.empty()) why = "a sampled or penalised head";
+                else if (req_logprobs >= 0) why = "logprobs";
+                else if (fol != nullptr || df2_trace != nullptr || o.lookup_chain > 0 || spec_cost || std::getenv("STRATA_NAN_INJECT") != nullptr)
+                    why = "a diagnostic switch";
+                else if (S_mtp != 3 || o.batch != 0 || pipe || kvg.on) why = "not one plain sequence with --spec 3";
+                else if (o.eos_ids.size() > 16) why = "more than 16 end tokens";
+                else if (!strata::metal_engine::chain_able(why)) {}
+                else return true;
+                static std::set<std::string> said;
+                if (said.insert(why).second) std::fprintf(stderr, "strata serve: STRATA_METAL_CHAIN: a request decodes as before (%s)\n", why.c_str());
+                return false;
+            }();
+#endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+#if defined(STRATA_GPU_METAL)
+                if (req_chain && !first_window && p + 16 < o.max_context) {
+                    int T = 1;   // the first round's window: spec/window_rule.hpp's min-p rule over the last draft
+                    if (req_spec_min_p > 0.0) { while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T; }
+                    else T = S_mtp;
+                    int32_t W[3] = {x, drafts[0], drafts[1]};
+                    const Clock::time_point c0 = Clock::now();
+                    if (!strata::metal_engine::chain_begin(W, T, p, stop_bound || hold_on, (int) produced_n, (int) max_new,
+                                                           hold_on ? (int) req_hold_n : -1, (int) req_hold_id, o.eos_ids.data(),
+                                                           (int) o.eos_ids.size(), err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    bool ended = false, eos = false, nf = false;
+                    for (;;) {
+                        int a = 0, Tn = 1;
+                        int32_t ov[3], d2[2];
+                        if (!strata::metal_engine::chain_accept(&a, ov, err)) {
+                            std::string e2;
+                            strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) req_spec_min_p, e2);
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        // #879 (Verifier::run's host scan of the head rows): a round whose logits are not all finite emits nothing
+                        if (strata::core::Verifier::nan_guard_on())
+                            if (const uint32_t m = strata::metal_engine::chain_nonfinite(T); m != 0u) {
+                                int row = 0;
+                                while (((m >> row) & 1u) == 0u) ++row;
+                                std::fprintf(stderr, "strata serve: non-finite logits (#879) in a decode window at position %lld (row %d): its "
+                                                     "tokens are not emitted, the request ends (DONE nonfinite) and the next request reads "
+                                                     "its prompt from token 0\n", (long long) (p + row), row);
+                                std::fflush(stderr);
+                                nf_hit = true;
+                                nan_flush = true;
+                                nf = true;
+                            }
+                        if (!nf) {
+                            for (int i = 0; i <= a; ++i) consumed.push_back(W[i]);
+                            draft_offered += T - 1;
+                            draft_accepted += a;
+                            for (int d = 0; d < T - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                            first_window = false;
+                            for (int i = 0; i <= a && produced_n < cap_now() && !eos; ++i) {
+                                std::printf("T %d\n", (int) ov[i]);
+                                if (hold_on && (int64_t) ov[i] == req_hold_id) hold_on = false;
+                                if (dump_on) dump_ids.push_back(ov[i]);
+                                strata::core::progress_beat();
+                                ++produced_n;
+                                if (sfx_on) sfx.append(ov[i]);
+                                eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) ov[i]) != o.eos_ids.end();
+                            }
+                            std::fflush(stdout);
+                            ++rounds;
+                            ++dec_windows;
+                            dec_T += T;
+                        }
+                        if (!strata::metal_engine::chain_next((float) req_spec_min_p, S_mtp, &Tn, d2, err)) {
+                            std::string e2;
+                            strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) req_spec_min_p, e2);
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        const bool more = !nf && !eos && produced_n < cap_now() && !stop_req.load() && p + a + 1 + 16 < o.max_context;
+                        if (more) {
+                            if (!strata::metal_engine::chain_submit(Tn, stop_bound || hold_on, (int) produced_n, (int) max_new,
+                                                                    hold_on ? (int) req_hold_n : -1, (int) req_hold_id, err)) {
+                                std::string e2;
+                                strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) req_spec_min_p, e2);
+                                std::printf("ERR %s\n", err.c_str());
+                                return 1;
+                            }
+                            x = ov[a];
+                            p += a + 1;
+                            W[0] = x;
+                            W[1] = d2[0];
+                            W[2] = d2[1];
+                            T = Tn;
+                            continue;
+                        }
+                        if (!strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) req_spec_min_p, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (nf) { finish = "nonfinite"; ended = true; }
+                        else if (eos) { finish = "stop"; ended = true; }
+                        else if (stop_req.load()) { finish = "cancel"; ended = true; }
+                        else {   // the cap (the loop's condition ends it, as below), or near the context's end: the rounds below go on
+                            ended = produced_n >= cap_now();
+                            x = ov[a];
+                            p += a + 1;
+                        }
+                        break;
+                    }
+                    dt_run += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+                    if (ended) break;
+                    continue;
+                }
+#endif
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -26022,8 +26156,88 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+#if defined(STRATA_GPU_METAL)
+        // STRATA_METAL_CHAIN=1 (qwen4-fused step 1, off by default): GPU-driven decode rounds (window.cpp Window::gr_*).  One
+        // command buffer a round - verify window, the accepted count and the commit on the GPU, the MTP draft round, the GDN fold -
+        // committed by this thread before the one in flight ends, from the drafts' probabilities the GPU leaves in a ring.  The
+        // emitted tokens are this loop's: the rounds compute the same rows; only the window sizes follow the min-p rule alone
+        // (no suffix lookups inside a chain).  It starts after the first window and hands back to this loop near the context's end.
+        const bool cli_chain = [&] {
+            const char* e = std::getenv("STRATA_METAL_CHAIN");
+            if (e == nullptr || std::string(e) != "1") return false;
+            std::string why;
+            if (!use_mtp || spec_uses_df2) why = "no MTP drafter";
+            else if (gated_proposal) why = "probabilistic drafts";
+            else if (!(sp.greedy || sp.temperature <= 0.0f)) why = "a sampled head";
+            else if (!follow.empty() || hashes != nullptr || !t_cycle.empty() || o.spec_corrupt > 0 || o.lookup_chain > 0 || spec_cost ||
+                     std::getenv("STRATA_NAN_INJECT") != nullptr)
+                why = "a diagnostic switch";
+            else if (S_mtp != 3 || o.spec != 3) why = "--spec 3 only";
+            else if (o.eos_ids.size() > 16) why = "more than 16 end tokens";
+            else if (!strata::metal_engine::chain_able(why)) {}
+            else return true;
+            std::fprintf(stderr, "strata generate: STRATA_METAL_CHAIN: off (%s)\n", why.c_str());
+            return false;
+        }();
+#endif
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
+#if defined(STRATA_GPU_METAL)
+            if (cli_chain && !first_window && p + 16 < o.max_context) {
+                int T = 1;   // the first round's window: spec/window_rule.hpp's min-p rule over the last draft
+                if (o.spec_min_p > 0.0) { while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T; }
+                else T = S_mtp;
+                int32_t W[3] = {x, drafts[0], drafts[1]};
+                if (!strata::metal_engine::chain_begin(W, T, p, false, 0, 0, -1, -1, o.eos_ids.data(), (int) o.eos_ids.size(), err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                bool eos = false;
+                for (;;) {
+                    int a = 0, Tn = 1;
+                    int32_t ov[3], d2[2];
+                    if (!strata::metal_engine::chain_accept(&a, ov, err)) {
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    ++window_hist[(size_t) T];
+                    ++rounds;
+                    drafts_total += T - 1;
+                    drafts_ok += a;
+                    ++accepted_hist[(size_t) a];
+                    for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+                        produced.push_back(ov[i]);
+                        if (sfx_on) sfx.append(ov[i]);
+                        eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) ov[i]) != o.eos_ids.end();
+                    }
+                    if (!strata::metal_engine::chain_next((float) o.spec_min_p, S_mtp, &Tn, d2, err)) {
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    x = ov[a];
+                    p += a + 1;
+                    if (!eos && (int64_t) produced.size() < max_new && p + 16 < o.max_context) {
+                        if (!strata::metal_engine::chain_submit(Tn, false, 0, 0, -1, -1, err)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                        T = Tn;
+                        if (rounds % 64 == 0)
+                            std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
+                                         (long long) produced.size(), (long long) rounds);
+                        continue;
+                    }
+                    if (!strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) o.spec_min_p, err)) {
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    break;
+                }
+                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                if (eos) break;
+                continue;   // max_new ends the loop; near the context's end the rounds below go on
+            }
+#endif
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)

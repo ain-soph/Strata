@@ -38,6 +38,7 @@ std::string read_file(const std::string& path) {
 }
 
 struct Context::Impl {
+    std::vector<void*> readonly;   // mark_readonly: MTLBuffer handles never written by a dispatch (STRATA_METAL_BARRIER=res)
     id<MTLDevice> dev;
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
@@ -642,8 +643,59 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     }
 }
 
+void Context::mark_readonly(const Buffer& b) {
+    if (b.chunks) for (void* h : *b.chunks) impl_->readonly.push_back(h);
+    else if (b.handle) impl_->readonly.push_back(b.handle);
+}
+
+// the resources of barrier group [i, next barrier): every buffer bound (and the indirect grids), less the read-only ones
+static void group_resources(const std::vector<Dispatch>& ds, size_t i, size_t nd, const std::vector<void*>& ro,
+                            std::vector<id<MTLResource>>& out) {
+    out.clear();
+    auto add = [&](id<MTLBuffer> mb) {
+        void* h = (__bridge void*) mb;
+        for (void* r : ro) if (r == h) return;
+        for (id<MTLResource> x : out) if ((__bridge void*) x == h) return;
+        out.push_back(mb);
+    };
+    for (size_t j = i; j < nd && (j == i || !ds[j].barrier); ++j) {
+        for (const auto& a : ds[j].args)
+            if (a.buf) { size_t o; add(BO(*a.buf, a.off, o)); }
+        if (ds[j].indirect) add(B(*ds[j].indirect));
+    }
+}
+
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     seg_tm_.n_dis_plain += ds.size();
+    static const bool res_bar = [] { const char* e = std::getenv("STRATA_METAL_BARRIER"); return e && std::string(e) == "res"; }();
+    if (res_bar) {
+        impl_->commit_residency_if_dirty();
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            const size_t nd = std::min(count, ds.size());
+            std::vector<id<MTLResource>> rs;
+            for (size_t i = 0; i < nd; ++i) {
+                if (i > 0 && ds[i].barrier) {
+                    group_resources(ds, i, nd, impl_->readonly, rs);
+                    if (!rs.empty()) [enc memoryBarrierWithResources:rs.data() count:rs.size()];
+                }
+                encode(enc, ds[i]);
+            }
+            [enc endEncoding];
+            [cb commit];
+            impl_->touch();
+            const auto t0 = std::chrono::steady_clock::now();
+            while (cb.status < MTLCommandBufferStatusCompleted &&
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+            if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+            return cb.GPUEndTime - cb.GPUStartTime;
+        }
+    }
     // The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
     // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
     static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");

@@ -1102,6 +1102,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             W_ = cx_->wrap(f_.map, f_.map_bytes, span);
         }
         if (W_.handle == nullptr) { err = "metal window: cannot wrap " + shard1 + " as a Metal buffer"; return false; }
+        cx_->mark_readonly(W_);
     }
     n_vocab_ = (int64_t) T("output.weight").shape[1];
     if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144;
@@ -1311,6 +1312,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             tot += ne / 32 * 34;
         }
         Q8_ = cx_->alloc((tot + 4095) / 4096 * 4096 + 4096);   // + a page: a file with Q8_0 HC already has no copies
+        cx_->mark_readonly(Q8_);
         std::vector<std::thread> th;
         const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
         for (unsigned k = 0; k < nth; ++k)
@@ -3441,6 +3443,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     }
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
+    cx_->mark_readonly(Wm_);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
     // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
     size_t tot = 0;

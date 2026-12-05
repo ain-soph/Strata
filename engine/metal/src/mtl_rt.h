@@ -188,6 +188,9 @@ public:
     double run(const std::vector<Dispatch>& ds, int reps = 1, bool concurrent = false, bool barrier_between = false);
     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
+    // STRATA_METAL_BARRIER=res (probe, K12): run_graph's barriers as memoryBarrierWithResources: over the buffers the next barrier group
+    // binds, less the ones marked read-only here (the mapped weights): the same ordering for every buffer the group touches
+    void mark_readonly(const Buffer& b);
     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).

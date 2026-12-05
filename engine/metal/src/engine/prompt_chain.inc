@@ -103,8 +103,13 @@ bool Window::pc_setup(int C) {
             // STRATA_PROMPT_V7=GU_TN,DN_TN (0 = off); the default comes from moe_mm_parity --bench / e2e prefill (opt/mmgu6-*.md)
             if (all_q6k) {
                 int vg = 32, vd = 64, vms = 8;   // s12 (T 2048, 256 experts): gate/up 1966 -> 1366 us, down 694 -> 666 us
-                if (const char* e7 = std::getenv("STRATA_PROMPT_V7")) { vg = vd = 0; std::sscanf(e7, "%d,%d", &vg, &vd); vms = b.ms; }
-                else if (e6) vms = b.ms;
+                if (e6) vms = b.ms;   // STRATA_PROMPT_V6 picks the group size, also for v7
+                if (const char* e7 = std::getenv("STRATA_PROMPT_V7")) {   // "0" or "GU_TN,DN_TN" (each 0 = that side on v6)
+                    int g = 0, d = 0, used = 0;
+                    if (std::strcmp(e7, "0") == 0) vg = vd = 0;
+                    else if (std::sscanf(e7, "%d,%d%n", &g, &d, &used) == 2 && e7[used] == 0) { vg = g; vd = d; }
+                    else std::fprintf(stderr, "strata metal: STRATA_PROMPT_V7=%s ignored (want 0 or GU_TN,DN_TN)\n", e7);
+                }
                 auto ok7 = [](int tn, int lo) { return tn == lo || tn == 2 * lo; };
                 if (vg && !ok7(vg, 32)) vg = 0;
                 if (vd && !ok7(vd, 64)) vd = 0;

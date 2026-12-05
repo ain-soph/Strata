@@ -1,3 +1,9 @@
+> **ain-soph fork, branch `serving-unify`** (based on upstream `main` f60fcb314, v0.2.28+18): one branch for Qwen3.8-Flash-Next
+> (`STRATA_GEOMETRY=flash_next`) and Qwen4-35B-A3B (`q4_lite`) on Apple Silicon Metal. It adds the M5 Ultra prompt/decode kernels and fast load,
+> Metal compact batching and concurrent MTP for `--batch 2`, the QSA indexer tail undo, routed down + combine in one dispatch, the Q6_K v7 prompt expert
+> kernels and hostpipe-sized `--prefill auto` calls. Each change keeps an env switch (`=0` restores upstream behaviour); outputs are bit-identical to the
+> per-model branches it replaces. What each commit does, its switch and how it was verified: [SERVING.md](SERVING.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

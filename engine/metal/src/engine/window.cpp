@@ -261,15 +261,22 @@ int metal_iq_dec_opt() {
 // STRATA_METAL_DOWN_COMB (default on; =0 off): the routed down and moe_combine_sh2 in one dispatch (moe_dcomb.metal
 // moe_down_comb: the last threadgroup of a row block combines it), one barrier group a layer fewer; bitwise the same bo.
 // M5 Ultra, Flash-Next AD-4.27, c=1 decode 151.5 -> 153.4 tok/s (+1.2 %), prefill unchanged (2026-11-23 A/B).
-// the down types moe_dcomb.metal instantiates: IQ4_NL (Flash-Next), and in a library built with STRATA_KQ_DOWN the K-quant / IQ4_XS
-// / IQ3_S downs (Qwen4 UD-Q6_K_XL: Q6_K; their moe_down host names are moe_down_k / moe_down, the same bodies)
-bool dcomb_type(int t) {
-    return t == ref::IQ4_NL || t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
-           t == ref::IQ4_XS || t == ref::IQ3_S;
+// The down types moe_dcomb.metal instantiates: IQ4_NL (Flash-Next), and in a library built with STRATA_KQ_DOWN the K-quant / IQ4_XS
+// / IQ3_S downs (their moe_down host names are moe_down_k / moe_down: the same bodies, bitwise the same bo).  The latter only with
+// STRATA_METAL_DOWN_COMB=2: M5 Ultra, Qwen4-35B-A3B UD-Q6_K_XL (Q6_K downs, top 8) c=1 decode 200.1 -> 199.3 and 199.0 -> 195.8
+// tok/s (two A/B pairs, 2026-12-05 U1): the fold does not pay with 8 experts a token and Q6_K's longer down.
+int metal_down_comb_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_METAL_DOWN_COMB");
+        return e ? std::atoi(e) : 1;
+    }();
+    return mode;
 }
-bool metal_down_comb() {
-    static const bool on = !(std::getenv("STRATA_METAL_DOWN_COMB") && std::string(std::getenv("STRATA_METAL_DOWN_COMB")) == "0");
-    return on;
+bool metal_down_comb() { return metal_down_comb_mode() != 0; }
+bool dcomb_type(int t) {
+    if (t == ref::IQ4_NL) return true;
+    return metal_down_comb_mode() == 2 && (t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
+                                            t == ref::IQ4_XS || t == ref::IQ3_S);
 }
 bool metal_iq_f16() {
     static const bool on = std::getenv("STRATA_METAL_IQ_F16") && std::string(std::getenv("STRATA_METAL_IQ_F16")) == "1";

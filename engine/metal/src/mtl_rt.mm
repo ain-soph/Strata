@@ -6,8 +6,12 @@
 #include "resource_path.h"
 
 #include <dlfcn.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -15,10 +19,13 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <thread>
+
+extern char** environ;
 
 namespace mtl {
 
@@ -42,6 +49,7 @@ struct Context::Impl {
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
+    std::mutex libs_mu;   // (ttft-opt) a library may be compiled on a background thread (Window::pc_warm_libs) while pipelines are made
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
@@ -284,6 +292,114 @@ void Context::lock_safe_math() {
     safe_math_locked_ = true;
 }
 
+
+// ---- (ttft-opt) the engine's own library cache: macOS's shader cache (one for every program of the user, size-capped) lost
+// the prompt chain's libraries often enough that the first prompt after 6 of 10 Qwen4 starts paid their ~12-14 s compile
+// (and a cold start's decode libraries ~17 s).  A library compiled from source here is ALSO compiled offline, once, on a
+// background thread, with the same front end (Xcode's `metal` of the same metalfe version as the OS's compiler, checked), the
+// same source text and the same options (safe math, the runtime's default language version), into
+// <cache>/<hash of source, options, OS build>.metallib; the next process loads that file instead of compiling (a few ms).
+// STRATA_METAL_LIBCACHE: unset = ~/Library/Caches/strata-metallib, 0 = off, else the folder.  STRATA_METAL_LIBCACHE_DEVDIR:
+// the developer dir for xcrun (default /Applications/Xcode.app/Contents/Developer when it exists, else xcrun's own).
+namespace {
+std::string libcache_dir() {
+    static const std::string d = [] {
+        const char* e = std::getenv("STRATA_METAL_LIBCACHE");
+        if (e && std::string(e) == "0") return std::string();
+        std::string p = e && *e ? std::string(e) : (std::getenv("HOME") ? std::string(std::getenv("HOME")) + "/Library/Caches/strata-metallib" : std::string());
+        if (p.empty()) return p;
+        ::mkdir(p.c_str(), 0755);
+        struct stat st {};
+        return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? p : std::string();
+    }();
+    return d;
+}
+uint64_t fnv1a(const std::string& s, uint64_t h = 1469598103934665603ull) {
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+// the OS's Metal compiler front end, e.g. "32023.922.4" (GPUCompiler's libraries name it); "" when it cannot be read
+std::string run_cmd(const std::vector<std::string>& argv, const std::string& devdir, std::string* out) {
+    int pfd[2];
+    if (::pipe(pfd) != 0) return "pipe";
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 2);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    std::vector<std::string> envs;
+    for (char** e = environ; e && *e; ++e)
+        if (std::strncmp(*e, "DEVELOPER_DIR=", 14) != 0) envs.push_back(*e);
+    if (!devdir.empty()) envs.push_back("DEVELOPER_DIR=" + devdir);
+    std::vector<char*> ev, av;
+    for (auto& x : envs) ev.push_back((char*) x.c_str());
+    ev.push_back(nullptr);
+    for (auto& x : argv) av.push_back((char*) x.c_str());
+    av.push_back(nullptr);
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, av[0], &fa, nullptr, av.data(), ev.data());
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(pfd[1]);
+    std::string o;
+    char buf[4096];
+    ssize_t n;
+    while ((n = ::read(pfd[0], buf, sizeof buf)) > 0) o.append(buf, (size_t) n);
+    ::close(pfd[0]);
+    if (rc != 0) return "spawn failed";
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    if (out) *out = o;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "" : ("exit " + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1) + ": " + o.substr(0, 400));
+}
+std::string libcache_devdir() {
+    if (const char* e = std::getenv("STRATA_METAL_LIBCACHE_DEVDIR")) return e;
+    struct stat st {};
+    return ::stat("/Applications/Xcode.app/Contents/Developer", &st) == 0 ? "/Applications/Xcode.app/Contents/Developer" : "";
+}
+// "" when the offline compiler's front end is the OS's own (metalfe-X.Y.Z in both), else why not
+const std::string& libcache_compiler_check() {
+    static const std::string why = [] {
+        std::string fe_os;
+        {   // the runtime's front end version: the string in the compiler library of the current GPUCompiler version
+            std::string out;
+            const std::string lib = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/Current/Libraries/libGPUCompilerImplLazy.dylib";
+            if (run_cmd({"/usr/bin/grep", "-a", "-o", "-m", "1", "metalfe-[0-9.]*", lib}, "", &out).empty()) fe_os = out.substr(0, out.find('\n'));
+        }
+        std::string out;
+        const std::string e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metal", "--version"}, libcache_devdir(), &out);
+        if (!e.empty()) return "the offline Metal compiler does not run (" + e + ")";
+        const size_t a = out.find("metalfe-");
+        const std::string fe_x = a == std::string::npos ? "" : out.substr(a, out.find_first_of(")\n", a) - a);
+        if (fe_os.empty() || fe_x != fe_os) return "the offline compiler (" + fe_x + ") is not the OS's (" + fe_os + ")";
+        return std::string();
+    }();
+    return why;
+}
+std::mutex g_fill_mu;   // one offline compile at a time (each runs the whole front end on a core)
+void libcache_fill(std::string src, std::string path, bool fast_math) {
+    std::thread([src = std::move(src), path = std::move(path), fast_math] {
+        std::lock_guard<std::mutex> lk(g_fill_mu);
+        struct stat st {};
+        if (::stat(path.c_str(), &st) == 0) return;
+        if (!libcache_compiler_check().empty()) {
+            static std::once_flag once;
+            std::call_once(once, [] { std::fprintf(stderr, "mtl: library cache: not filled: %s\n", libcache_compiler_check().c_str()); });
+            return;
+        }
+        const std::string tmp = path + "." + std::to_string((long) ::getpid()), ms = tmp + ".metal", air = tmp + ".air", lib = tmp + ".metallib";
+        { std::ofstream f(ms, std::ios::binary); f << src; }
+        const double t0 = now_s();
+        std::string e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metal", "-std=metal4.1",
+                                 std::string("-fmetal-math-mode=") + (fast_math ? "fast" : "safe"), "-c", ms, "-o", air}, libcache_devdir(), nullptr);
+        if (e.empty()) e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metallib", air, "-o", lib}, libcache_devdir(), nullptr);
+        if (e.empty() && ::rename(lib.c_str(), path.c_str()) != 0) e = "rename failed";
+        ::unlink(ms.c_str()); ::unlink(air.c_str()); ::unlink(lib.c_str());
+        std::fprintf(stderr, "mtl: library cache: %s %s (%.1f s)\n", e.empty() ? "wrote" : "could not write", path.c_str(), now_s() - t0);
+        if (!e.empty()) std::fprintf(stderr, "mtl: library cache: %s\n", e.c_str());
+    }).detach();
+}
+}  // namespace
+
 int Context::compile(const std::vector<std::string>& files, const std::string& prelude, bool fast_math) {
     std::string why;
     const int id = compile_try(files, prelude, fast_math, &why);
@@ -348,11 +464,37 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         o.fastMathEnabled = fast_math;
     }
     NSError* err = nil;
+    // (ttft-opt) the engine's own library cache (see libcache_fill): the offline-compiled library of this exact text and options
+    std::string cpath;
+    if (!libcache_dir().empty()) {
+        static const std::string os = [[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String];
+        char key[40];
+        std::snprintf(key, sizeof key, "%016llx", (unsigned long long) fnv1a(src, fnv1a(os + (fast_math ? "|fast|4.1" : "|safe|4.1"))));
+        cpath = libcache_dir() + "/" + key + ".metallib";
+        struct stat st {};
+        if (::stat(cpath.c_str(), &st) == 0) {
+            id<MTLLibrary> cl = [impl_->dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:cpath.c_str()]] error:&err];
+            if (cl) {
+                std::lock_guard<std::mutex> lk(impl_->libs_mu);
+                impl_->libs.push_back(cl);
+                return (int)impl_->libs.size() - 1;
+            }
+            std::fprintf(stderr, "mtl: library cache: %s did not load (%s); compiling the source\n", cpath.c_str(),
+                         err ? [[err localizedDescription] UTF8String] : "?");
+            ::unlink(cpath.c_str());
+            err = nil;
+        }
+    }
+    const double c0 = now_s();
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
     if (!lib) {
         if (why) *why = err ? [[err localizedDescription] UTF8String] : "unknown";
         return -1;
     }
+    // a library worth caching: one macOS's own cache did not have (it compiled for a while)
+    static const double fill_min_s = std::getenv("STRATA_METAL_LIBCACHE_MIN_S") ? std::atof(std::getenv("STRATA_METAL_LIBCACHE_MIN_S")) : 0.3;
+    if (!cpath.empty() && now_s() - c0 >= fill_min_s) libcache_fill(src, cpath, fast_math);
+    std::lock_guard<std::mutex> lk(impl_->libs_mu);
     impl_->libs.push_back(lib);
     return (int)impl_->libs.size() - 1;
 }
@@ -361,11 +503,16 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     NSError* err = nil;
     id<MTLFunction> f;
     NSString* name = [NSString stringWithUTF8String:fn.c_str()];
+    id<MTLLibrary> L;
+    {
+        std::lock_guard<std::mutex> lk(impl_->libs_mu);
+        L = impl_->libs[lib];
+    }
     if (c.vals.empty()) {
-        f = [impl_->libs[lib] newFunctionWithName:name];
+        f = [L newFunctionWithName:name];
         // a function with (optional) function constants needs a specialization even when none is set
         if (f && f.functionConstantsDictionary.count > 0)
-            f = [impl_->libs[lib] newFunctionWithName:name constantValues:[MTLFunctionConstantValues new] error:&err];
+            f = [L newFunctionWithName:name constantValues:[MTLFunctionConstantValues new] error:&err];
     } else {
         MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
         for (const auto& v : c.vals) {
@@ -378,7 +525,7 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
                 default: [cv setConstantValue:&uv type:MTLDataTypeUInt atIndex:v.index]; break;
             }
         }
-        f = [impl_->libs[lib] newFunctionWithName:name constantValues:cv error:&err];
+        f = [L newFunctionWithName:name constantValues:cv error:&err];
     }
     if (!f) {
         std::fprintf(stderr, "mtl: no function %s %s\n", fn.c_str(), err ? [[err localizedDescription] UTF8String] : "");

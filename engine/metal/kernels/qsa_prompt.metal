@@ -184,11 +184,18 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
 // the heads.  The tail block n_bid (the `dead` key, + 1e9 when it has cells) and blocks past it are left to the
 // scalar path: the tail is scored here by one simdgroup a token; blocks > n_bid are not written (qsa_topk reads
 // b <= n_bid).  grid (ceil(max blocks / 64), ceil(T / 16)), 128 threads.
+// (ttft-opt, K9) function constant 9 = true: the grid is (ceil(T / 16), ceil(max blocks / 64)) instead - the token tiles of one
+// block tile are neighbours in the dispatch order, so the 64 pooled keys a threadgroup reads come from the cache for all but
+// the first (the default order streamed the whole pooled table from DRAM once per 16 tokens: 117 MB a layer at 917K).
+// Each threadgroup's work is unchanged: bitwise the same scores.
+constant bool QSA_SCORE_SWAP [[function_constant(9)]];
+constant bool qsa_score_swap = is_function_constant_defined(QSA_SCORE_SWAP) && QSA_SCORE_SWAP;
 kernel void qsa_score_mm(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
                          device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                          constant QsaArgs& a [[buffer(4)]],
-                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         uint3 tg_in [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint3 tg = qsa_score_swap ? uint3(tg_in.y, tg_in.x, tg_in.z) : tg_in;
     threadgroup float ot[64 * 64];
     const int b0 = int(tg.x) * 64, t0 = int(tg.y) * 16;
     const uint nb_all = (a.pos0 + a.n_tok) / 4 + 1;   // blocks any token of the chunk can score

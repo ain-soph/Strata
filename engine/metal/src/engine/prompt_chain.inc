@@ -6,7 +6,7 @@
 // window's history parity, RoPE table and pending fold.  No head: the last prompt token runs as a decode window.
 //
 // The 8-row-window prompt path stays as the fallback: STRATA_METAL_PROMPT=window, and prompts shorter than
-// STRATA_METAL_PROMPT_MIN rows (default 32).  STRATA_METAL_PROMPT_CHUNK = C (default 2048).  The kernel variants
+// STRATA_METAL_PROMPT_MIN rows (default 16).  STRATA_METAL_PROMPT_CHUNK = C (default 2048).  The kernel variants
 // follow prompt_chain's defaults: matrix-unit register operands where the GPU has the M5's right-input layout
 // (COOP_K4, function constant 7), else the older expert and attention kernels (the M4).
 
@@ -36,9 +36,40 @@ int pc_unit_of(int t) {
 }
 }  // namespace
 
+namespace {
+// (ttft-opt, test tooling) STRATA_METAL_PROMPT_NONCE=<text>: a comment line with it in the prompt libraries' preludes, so macOS's
+// shader cache misses them (the cold first prompt, on demand); nothing else changes
+void pc_nonce(strata_metal::MslLib& L) {
+    if (const char* e = std::getenv("STRATA_METAL_PROMPT_NONCE")) L.prelude = "// nonce " + std::string(e) + "\n" + L.prelude;
+}
+}  // namespace
+
+// (ttft-opt) the prompt chain's libraries on background threads, one each (macOS compiles them in parallel): started by
+// Window::init beside the rest of the load, taken by pc_setup.  The same sources, preludes and options as pc_setup compiled
+// before, so the libraries are the same ones.  STRATA_METAL_PROMPT_WARM=0: off (pc_setup compiles them, as before).
+void Window::pc_warm_libs() {
+    const char* e = std::getenv("STRATA_METAL_PROMPT_WARM");
+    if ((e && std::string(e) == "0") || (std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window")) return;
+    using namespace strata_metal;
+    MslLib L0 = lib_prompt(kq_down_prelude(f_)), L1 = lib_prompt_gdn(), L2 = lib_prompt_qsa();
+    pc_nonce(L0); pc_nonce(L1); pc_nonce(L2);
+    mtl::Context* cx = cx_.get();
+    pc_libs_ = std::async(std::launch::async, [cx, L0, L1, L2] {
+        const double t0 = now_ms();
+        auto one = [cx](const MslLib& L) { return std::async(std::launch::async, [cx, L] { return cx->compile(L.files, L.prelude); }); };
+        auto f0 = one(L0), f1 = one(L1), f2 = one(L2);
+        auto f3 = std::async(std::launch::async, [cx] { return std::getenv("COOP_K4") ? -1 : cx->compile({"mm_bench.metal"}, "#define NO_GGML_COMMON 1\n"); });
+        PcLibs r;
+        r.lib = f0.get(); r.lgdn = f1.get(); r.lqsa = f2.get(); r.lbench = f3.get();
+        r.ms = now_ms() - t0;
+        return r;
+    });
+}
+
 bool Window::coop_k4() {
     if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;
-    const int lib = cx_->compile({"mm_bench.metal"}, "#define NO_GGML_COMMON 1\n");
+    if (lbench_ < 0) lbench_ = cx_->compile({"mm_bench.metal"}, "#define NO_GGML_COMMON 1\n");   // (ttft-opt) once: m5_layout() and pc_setup both ask
+    const int lib = lbench_;
     mtl::Pipeline p = cx_->pipeline(lib, "coop_layout_16_64_32");
     mtl::Buffer out = cx_->alloc(4 * 3 * 32 * 128 * 4);
     mtl::Dispatch d;
@@ -63,12 +94,22 @@ bool Window::pc_setup(int C) {
     PromptBufs& b = pb_;
     if (b.C >= C) return true;
     const double t0 = now_ms();
+    double libs_wait = -1, libs_ms = 0;
     if (b.C == 0) {
         using namespace strata_metal;
-        auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        b.lib = cc(lib_prompt(kq_down_prelude(f_)));
-        b.lgdn = cc(lib_prompt_gdn());
-        b.lqsa = cc(lib_prompt_qsa());
+        if (pc_libs_.valid()) {   // (ttft-opt) compiled on background threads since Window::init
+            const double w0 = now_ms();
+            const PcLibs r = pc_libs_.get();
+            libs_wait = now_ms() - w0;
+            libs_ms = r.ms;
+            b.lib = r.lib; b.lgdn = r.lgdn; b.lqsa = r.lqsa;
+            if (lbench_ < 0 && r.lbench >= 0) lbench_ = r.lbench;
+        } else {
+            auto cc = [&](MslLib L) { pc_nonce(L); return cx_->compile(L.files, L.prelude); };
+            b.lib = cc(lib_prompt(kq_down_prelude(f_)));
+            b.lgdn = cc(lib_prompt_gdn());
+            b.lqsa = cc(lib_prompt_qsa());
+        }
         b.k4 = coop_k4();
     }
     // pc_chunk's GPU submissions complete before it returns. Only scratch buffers are replaced;
@@ -214,9 +255,10 @@ bool Window::pc_setup(int C) {
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
-    std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
+    std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms%s\n",
                  C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
-                 now_ms() - t0);
+                 now_ms() - t0, libs_wait >= 0 ? (" (libraries compiled in the background in " + std::to_string((int) libs_ms) +
+                                                  " ms, waited " + std::to_string((int) libs_wait) + " ms)").c_str() : "");
     return true;
 }
 
@@ -254,6 +296,10 @@ void Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0
     const double g0 = now_ms();
     const double gg = cx_->run(ds);
     const char* path = std::getenv("STRATA_PROMPT_KPROF");
+    // (ttft-opt) STRATA_PROMPT_KPROF_AT=p1,p2,..: only the chunks holding those cells are profiled, each in its own table
+    // (<path>.<chunk's first cell>; the accumulator restarts per chunk)
+    std::string at_path;
+    if (std::getenv("STRATA_PROMPT_KPROF_AT") && path != nullptr && path[0] == '/') { at_path = std::string(path) + "." + std::to_string((long long) pos0); path = at_path.c_str(); }
     FILE* f = path != nullptr && path[0] == '/' ? std::fopen(path, "w") : stderr;
     if (f == nullptr) f = stderr;
     double tot = 0;
@@ -265,6 +311,7 @@ void Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0
     std::fprintf(f, "KPROF chunk pos %lld rows %d: %zu dispatches, sum of single-dispatch GPU times %.1f ms; the same chunk as one command buffer %.1f ms (GPU %.1f)\n",
                  (long long) pos0, nT, ds.size(), sum * 1e3, now_ms() - g0, gg * 1e3);
     if (f != stderr) std::fclose(f);
+    if (!at_path.empty()) acc.clear();
 }
 
 // The host rows of a chunk: the token embedding rows (dequantized from the model file; rows of an image are the caller's) and the
@@ -333,6 +380,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     if (ple_on_) std::memcpy(b.pemb.as<float>(), cur.ple.data(), (size_t) nT * N * 4);
     b.host_ms += now_ms() - th0;
+    const double te0 = now_ms();
     std::vector<mtl::Dispatch> ds;
     ds.reserve(2400);
     nb_ = false;
@@ -467,16 +515,22 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               G_QPREP, nT, 256);
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
+                // (ttft-opt, K9) STRATA_PROMPT_SCORE_SWAP=0: the old grid order (see qsa_prompt.metal function constant 9)
+                static const bool sswap = !(std::getenv("STRATA_PROMPT_SCORE_SWAP") && std::string(std::getenv("STRATA_PROMPT_SCORE_SWAP")) == "0");
+                const uint32_t gb = (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), gt = (uint32_t) ((nT + 15) / 16);
                 if (b.k4)
-                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                                 mtl::Arg::B(b.scores), mtl::Arg::V(a)},
-                      (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);
+                    D(sswap ? P_(b.lqsa, "qsa_score_mm", mtl::Constants().b(9, true), "qsa_score_mm#swap") : P_(b.lqsa, "qsa_score_mm"),
+                      {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
+                       mtl::Arg::B(b.scores), mtl::Arg::V(a)},
+                      sswap ? gt : gb, sswap ? gb : gt, 128);
                 else
                     D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                               mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
             }
-            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            static const bool topk_agg = !(std::getenv("STRATA_METAL_TOPK_AGG") && std::string(std::getenv("STRATA_METAL_TOPK_AGG")) == "0");
+            D(topk_agg ? P_(b.lqsa, "qsa_topk") : P_(b.lqsa, "qsa_topk", mtl::Constants().b(10, false), "qsa_topk#noagg"),
+              {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
             if (b.k4) {
                 const uint32_t nq = (uint32_t) nT * G_QOUT;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
@@ -726,7 +780,18 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     // STRATA_PROMPT_KPROF=1 (test tooling): every dispatch alone in its own command buffer, its GPU time kept per kernel and
     // shape, a table at exit.  The chunk then runs once more as a whole, so the GDN state is advanced twice: profiling only.
     static const bool kprof = std::getenv("STRATA_PROMPT_KPROF") != nullptr;
-    if (kprof && nT >= 1024) pc_kprof(ds, nT, pos0);
+    static const std::vector<int64_t> kprof_at = [] {   // (ttft-opt) STRATA_PROMPT_KPROF_AT: the cells whose chunks are profiled
+        std::vector<int64_t> v;
+        if (const char* e = std::getenv("STRATA_PROMPT_KPROF_AT"))
+            for (const char* q = e; *q;) { v.push_back(std::atoll(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
+        return v;
+    }();
+    bool kp = kprof && nT >= 1024;
+    if (kp && !kprof_at.empty()) {
+        kp = false;
+        for (const int64_t c : kprof_at) kp = kp || (c >= pos0 && c < pos0 + nT);
+    }
+    if (kp) pc_kprof(ds, nT, pos0);
     static const bool hostpipe = [] { const char* e = std::getenv("STRATA_METAL_PROMPT_HOSTPIPE"); return !(e && std::string(e) == "0"); }();
     if (hostpipe && next_tokens != nullptr && next_nT > 0 && g_embd_rows == nullptr) {
         const int32_t pv[2] = {nT >= 2 ? (int32_t) tokens[nT - 2] : ss.ple_prev[1], (int32_t) tokens[nT - 1]};
@@ -739,6 +804,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             return h;
         });
     }
+    b.enc_ms += now_ms() - te0;
     const double g = cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
@@ -767,21 +833,52 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     return true;
 }
 
-bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
-                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err,
-                    const int64_t* hint_tokens, int64_t hint_n) {
+namespace {
+int pc_chunk_rows() {   // C: the prompt chain's chunk (STRATA_METAL_PROMPT_CHUNK; --prefill auto's; else 2048)
     static const int C = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         return std::max(64, std::min(8192, e ? std::atoi(e) : g_prompt_chunk_auto > 0 ? g_prompt_chunk_auto : 2048));
     }();
+    return C;
+}
+}  // namespace
+
+// (ttft-opt) READY's prompt warm-up (generate.cpp, before the first request is read): the scratch buffers for the full chunk
+// (pc_setup only grows them, so a prompt of a new size no longer reallocates them all: 31-62 ms at 75-295 rows, 223-277 ms at
+// 2048 on Qwen4 1M), then a dummy prompt per size in `rows` at cell 0 so its pipelines exist.  Nothing a request can see is
+// kept: the caller zeroes the session (session_zero) after it, exactly as a request that reuses nothing starts.
+bool Window::prompt_warm(const std::vector<int>& rows, std::string& err) {
+    const double t0 = now_ms();
+    const int C = pc_chunk_rows();
+    if (!pc_setup(C)) { err = "metal prompt warm-up: setup failed"; return false; }
+    const double t1 = now_ms();
+    std::string done;
+    for (int r : rows) {
+        const int n = std::min(r, C);
+        if (n < 1 || n + 2 >= max_cells_) continue;
+        const std::vector<int64_t> tk((size_t) n, 1);
+        const double r0 = now_ms();
+        if (!prompt(tk.data(), n, 0, nullptr, err)) return false;
+        done += " " + std::to_string(n) + ":" + std::to_string((int) (now_ms() - r0));
+    }
+    std::fprintf(stderr, "strata metal: prompt warm-up: buffers for %d rows %.0f ms; dummy prompts (rows:ms)%s; total %.0f ms\n",
+                 C, t1 - t0, done.empty() ? " none" : done.c_str(), now_ms() - t0);
+    return true;
+}
+
+bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
+                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err,
+                    const int64_t* hint_tokens, int64_t hint_n) {
+    const int C = pc_chunk_rows();
     static const bool xcall_on = [] {
         const char* e = std::getenv("STRATA_METAL_HOSTPIPE_XCALL");
         return !(e && std::string(e) == "0");
     }();
+    const double ts0 = now_ms();
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     flush_post();   // (concurrent MTP) a batch commit's queued folds land before a prompt runs on the state (none queued: no-op)
     const double t0 = now_ms();
-    pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
+    pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = pb_.enc_ms = 0;
     bool keep_pc = false;
     struct MtpJoin { Window* w; bool& keep_pc; ~MtpJoin() { w->mtp_wait(); if (!keep_pc) w->pc_drain(); } } mtp_join{this, keep_pc};   // (every way out waits for the drafter's last rows)
     for (int64_t c = 0; c < n; c += C) {
@@ -793,7 +890,12 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
             next_nT = (int) std::min<int64_t>(C, hint_n);
             next_ptr = hint_tokens;
         }
+        static const bool chunk_log = std::getenv("STRATA_PROMPT_CHUNK_LOG") != nullptr;   // (ttft-opt) one line per chunk: cell, rows, wall, GPU, host
+        const double cl0 = now_ms(), cg0 = pb_.gpu_ms, ch0 = pb_.host_ms, cp0 = pb_.ple_ms, cd0 = pb_.hidden_ms;
         if (!pc_chunk(tokens + c, nT, pos0 + c, err, next_ptr, next_nT)) return false;
+        if (chunk_log)
+            std::fprintf(stderr, "strata metal: prompt chunk at %lld rows %d: %.2f ms (GPU %.2f, host rows %.2f [PLE %.2f, beside the GPU %.2f])\n",
+                         (long long) (pos0 + c), nT, now_ms() - cl0, pb_.gpu_ms - cg0, pb_.host_ms - ch0, pb_.ple_ms - cp0, pb_.hidden_ms - cd0);
         if (on_chunk) {
             const double tm0 = now_ms();
             mpsrc_ = &pb_.R;   // the drafter's prompt rows are this chunk's final residuals
@@ -806,8 +908,8 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     }
     if (xcall_on && hint_tokens != nullptr && hint_n > 0 && pc_next_.valid()) keep_pc = true;
     if (std::getenv("STRATA_METAL_TRACE") || std::getenv("STRATA_METAL_PROFILE"))
-        std::fprintf(stderr, "strata metal: prompt %lld tokens in %.1f ms (GPU %.1f ms, host rows %.1f ms [+%.1f ms beside the GPU; embeddings %.1f, PLE %.1f], drafter rows %.1f ms) "
-                             "-> %.1f tok/s\n", (long long) n, now_ms() - t0, pb_.gpu_ms, pb_.host_ms, pb_.hidden_ms, pb_.emb_ms, pb_.ple_ms, pb_.mtp_ms,
-                     1000.0 * (double) n / (now_ms() - t0));
+        std::fprintf(stderr, "strata metal: prompt %lld tokens in %.1f ms (GPU %.1f ms, host rows %.1f ms [+%.1f ms beside the GPU; embeddings %.1f, PLE %.1f], drafter rows %.1f ms, "
+                             "encode %.1f ms, setup %.1f ms) -> %.1f tok/s\n", (long long) n, now_ms() - t0, pb_.gpu_ms, pb_.host_ms, pb_.hidden_ms, pb_.emb_ms, pb_.ple_ms, pb_.mtp_ms,
+                     pb_.enc_ms, t0 - ts0, 1000.0 * (double) n / (now_ms() - t0));
     return true;
 }

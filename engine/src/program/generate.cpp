@@ -216,6 +216,7 @@ void loop_coda_set(const char* sel);                  // metal/src/engine/loop.i
 #endif
 void set_dump_routing(const char* path);   // metal/src/engine/window.cpp: --dump-routing on the Metal window
 int64_t prompt_chunk_for_auto();   // metal/src/engine/window.cpp: --prefill auto's chunk (4 Metal prompt chunks a call)
+bool prompt_warm(const std::vector<int>& rows, bool* ran, std::string& err);   // metal/src/engine/window.cpp (ttft-opt): READY's prompt warm-up
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
 bool window_compact_batch();
 void window_select_main_slot(int slot);
@@ -14388,6 +14389,16 @@ int main(int argc, char** argv) {
         bool nf_prompt_windows = false, short_read_off_once = false;
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
+#if defined(STRATA_GPU_METAL)
+        // (ttft-opt) Metal: the prompt chain (a fixed ~70 ms on M5 Ultra, Qwen4 / ~110 ms Flash-Next, + ~0.5 ms a token) beats the
+        // verify windows (~2.4 / 3.5 ms a token) from ~22 / 28 new tokens on, not from 64: a part of more than 24 tokens takes the
+        // batched path (ttft-20261205 stage 1: Qwen4 48 tokens 149 -> 102 ms, 67 tokens 190 -> 112 ms).  STRATA_METAL_SHORT_READ=N
+        // sets it (64 = the class default before); --short-read N still wins.
+        if (!o.short_read_set) {
+            const char* e = std::getenv("STRATA_METAL_SHORT_READ");
+            o.short_read = e ? std::max(0LL, std::atoll(e)) : std::min<int64_t>(o.short_read, 24);
+        }
+#endif
         std::vector<ConvCheckpoint> checks;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
@@ -14957,10 +14968,21 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // (ttft-opt) a snapshot larger than the RAM budget goes straight to the SSD tier (captured, then written by the background
+            // writer like an evicted one, its RAM given back once written) instead of being dropped: Qwen4's 1M context makes snapshots
+            // of ~12 GB, past the 8 GiB the RAM tier may hold.  STRATA_SPILL_DIRECT=0: off (skipped, as before).
+            bool direct_ssd = false;
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                static const bool direct_on = !(std::getenv("STRATA_SPILL_DIRECT") && std::string(std::getenv("STRATA_SPILL_DIRECT")) == "0");
+                const strata::core::SpillBudget sb = spill.enabled() ? spill.budget() : strata::core::SpillBudget{};
+                if (!(direct_on && n_st == 0 && spill_writer && (uint64_t) estimate + (uint64_t(1) << 20) <= sb.cap)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                                 estimate >> 20);
+                    return true;
+                }
+                direct_ssd = true;
+                std::fprintf(stderr, "strata serve: conversation cache: snapshot %zu MiB exceeds the RAM budget: straight to the SSD tier\n",
                              estimate >> 20);
-                return true;
             }
             const auto t0 = Clock::now();
             try {
@@ -15091,6 +15113,18 @@ int main(int argc, char** argv) {
                     if (spill_put(image, "the RAM floor after the capture")) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
+                    return true;
+                }
+                if (direct_ssd) {   // (ttft-opt) never into the RAM tier: to the background writer (its RAM back once written)
+                    const size_t nt = image.live.ids.size();
+                    if (!spill_ready(image, "larger than the RAM budget")) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                                     estimate >> 20);
+                        return true;
+                    }
+                    spill_writer->push(std::move(image));
+                    std::fprintf(stderr, "strata serve: conversation cache: captured %zu tokens%s for the SSD tier in %.1f ms (written in the background)\n",
+                                 nt, src.what.c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
@@ -17040,6 +17074,40 @@ int main(int argc, char** argv) {
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
+#if defined(STRATA_GPU_METAL)
+        // (ttft-opt) the prompt chain made ready after READY and before the first request line is read (a request sent meanwhile
+        // waits in the pipe for the rest of it): its buffers for the full chunk and the pipelines of dummy prompts at cell 0 - the
+        // first prompt after a start paid them (and the libraries' compile, now started at the window's init: up to ~12 s when
+        // macOS's shader cache had lost them).  The session is then zeroed exactly as after the window warm-up above (no checkpoint,
+        // conversation entry, RNG draw or statistic is touched).  STRATA_METAL_PROMPT_WARM=0: off; STRATA_METAL_PROMPT_WARM_ROWS=a,b:
+        // the dummy prompts' sizes (default 64; 0 = buffers and libraries only).
+        if (n_stages == 1 && !(std::getenv("STRATA_METAL_PROMPT_WARM") && std::string(std::getenv("STRATA_METAL_PROMPT_WARM")) == "0")) {
+            std::vector<int> rows;
+            {
+                const char* e = std::getenv("STRATA_METAL_PROMPT_WARM_ROWS");
+                std::string v = e ? e : "64";
+                size_t a = 0;
+                while (a <= v.size()) {
+                    const size_t b = v.find(',', a);
+                    const std::string t = v.substr(a, b == std::string::npos ? std::string::npos : b - a);
+                    if (!t.empty() && std::atoi(t.c_str()) > 0) rows.push_back(std::atoi(t.c_str()));
+                    if (b == std::string::npos) break;
+                    a = b + 1;
+                }
+            }
+            std::string werr;
+            bool ran = false;
+            if (!strata::metal_engine::prompt_warm(rows, &ran, werr)) {
+                std::fprintf(stderr, "strata serve: prompt warm-up failed: %s\n", werr.c_str());
+                exit_if_gpu_fatal(werr);
+            }
+            if (ran) {
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+                cudaStreamSynchronize(main_stream);
+            }
+            std::fflush(stderr);
+        }
+#endif
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;

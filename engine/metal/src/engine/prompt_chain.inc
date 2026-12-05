@@ -384,7 +384,28 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         dq(tup, b.WU, 0, HC);
         D(P_(b.lib, "gr_norm_h"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]), mtl::Arg::B(W_, tn.offset),
                                   mtl::Arg::B(b.xnh), mtl::Arg::V(a)}, HC, nT, 256);
-        gemm(b.xnh, b.WD, b.V, nT, LR + HC, HC * N);
+        // STRATA_PROMPT_HC_SPLIT=<tm>_<tn>_<sg> (K11): the down rows' full tiles, then the inject columns (LR .. LR + HC) in a
+        // narrow gemm_f16_n0 tile, instead of one tile row of which the last 64-wide tile is 94% padding (bitwise: tiles only cut the output)
+        static const std::string hc_split = [] { const char* e = std::getenv("STRATA_PROMPT_HC_SPLIT"); return std::string(e ? e : ""); }();
+        if (!hc_split.empty() && hc_split != "0") {
+            int tm = 64, tn = 64, sg = 4;
+            gemm_tile(cx_->device_name(), nT, LR + HC, HC * N, tm, tn, sg);
+            if (LR % tn == 0) {
+                PcGemmArgs g{nT, LR + HC, HC * N, 0};
+                const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_" + std::to_string(sg);
+                D(P_(b.lib, fn), {mtl::Arg::B(b.xnh), mtl::Arg::B(b.WD), mtl::Arg::B(b.V), mtl::Arg::V(g)}, LR / tn, (nT + tm - 1) / tm, 32 * sg);
+                int rm = 16, rn = 16, rs = 1;
+                if (hc_split != "1") std::sscanf(hc_split.c_str(), "%d_%d_%d", &rm, &rn, &rs);
+                PcGemmArgs gi{nT, LR + HC, HC * N, LR};
+                D(P_(b.lib, "gemm_f16_n0_" + std::to_string(rm) + "_" + std::to_string(rn) + "_" + std::to_string(rs)),
+                  {mtl::Arg::B(b.xnh), mtl::Arg::B(b.WD), mtl::Arg::B(b.V), mtl::Arg::V(gi)}, (HC + rn - 1) / rn, (nT + rm - 1) / rm, 32 * rs);
+                ds.back().barrier = false;   // beside the down rows: the same inputs, other columns of V
+            } else {
+                gemm(b.xnh, b.WD, b.V, nT, LR + HC, HC * N);
+            }
+        } else {
+            gemm(b.xnh, b.WD, b.V, nT, LR + HC, HC * N);
+        }
         D(P_(b.lib, "gr_epi_down"), {mtl::Arg::B(b.V), mtl::Arg::B(b.loh), mtl::Arg::B(b.inj[1 - cur_inj]), mtl::Arg::V(ea)},
           (nT * (LR + HC) + 255) / 256, 1, 256);
         PcGemmArgs g{nT, HC * N, LR, 0};

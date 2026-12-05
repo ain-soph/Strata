@@ -102,6 +102,30 @@ kernel void gemm_f16(device half* A [[buffer(0)]], device half* B [[buffer(1)]],
     op.run(mA, mB, mY);
 }
 
+// gemm_f16_n0: gemm_f16 over the output columns n0 .. N - 1 only (n0 = a.pad), tile x from there: the HC down GEMM's last few
+// columns (the inject rows, 4 of N = hc_lr + 4) in a narrow tile instead of a 64-wide one that is 94% padding.  Same matmul2d
+// descriptor family and K loop as gemm_f16: the tile only selects outputs.
+template <int TM, int TN, int SG>
+kernel void gemm_f16_n0(device half* A [[buffer(0)]], device half* B [[buffer(1)]], device float* Y [[buffer(2)]],
+                        constant GemmArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    const int n0 = a.pad + int(tg.x) * TN;
+    auto mA = tA.slice(0, int(tg.y) * TM);
+    auto mB = tB.slice(0, n0);
+    auto mY = tY.slice(n0, int(tg.y) * TM);
+    op.run(mA, mB, mY);
+}
+template [[host_name("gemm_f16_n0_16_16_1")]] kernel decltype(gemm_f16_n0<16, 16, 1>) gemm_f16_n0<16, 16, 1>;
+template [[host_name("gemm_f16_n0_32_16_1")]] kernel decltype(gemm_f16_n0<32, 16, 1>) gemm_f16_n0<32, 16, 1>;
+template [[host_name("gemm_f16_n0_64_16_2")]] kernel decltype(gemm_f16_n0<64, 16, 2>) gemm_f16_n0<64, 16, 2>;
+template [[host_name("gemm_f16_n0_16_32_1")]] kernel decltype(gemm_f16_n0<16, 32, 1>) gemm_f16_n0<16, 32, 1>;
+template [[host_name("gemm_f16_n0_64_32_4")]] kernel decltype(gemm_f16_n0<64, 32, 4>) gemm_f16_n0<64, 32, 4>;
+template [[host_name("gemm_f16_n0_16_64_2")]] kernel decltype(gemm_f16_n0<16, 64, 2>) gemm_f16_n0<16, 64, 2>;
+
 #define DQ(F) template [[host_name("dq_f16_" #F)]] kernel decltype(dq_f16<F>) dq_f16<F>;
 #define DQ_(F) DQ(F)
 DQ_(T_F32) DQ_(T_BF16) DQ_(T_Q4_0) DQ_(T_Q5_0) DQ_(T_IQ4_NL) DQ_(T_IQ4_XS) DQ_(T_Q2_0) DQ_(T_IQ3_XXS) DQ_(T_IQ3_S)

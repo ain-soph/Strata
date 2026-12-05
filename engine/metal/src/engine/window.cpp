@@ -804,7 +804,6 @@ private:
     int64_t gr_p_ = 0;              // the current round's first cell
     int gr_T_ = 0, gr_a_ = 0, gr_hp_ = 0;
     int32_t gr_W_[3] = {}, gr_out_[3] = {}, gr_nd_[2] = {};
-    bool gr_used_sel_ = false;
     int64_t gr_mrope_hi_ = 0;
     void* gr_pre_[4][2] = {};       // the next round's encoded buffers by (T, sel)
     int64_t gr_pre_round_ = -1;
@@ -3480,7 +3479,6 @@ bool Window::gr_able(std::string& why) {
     else if (stream_) why = "SSD streaming of the experts";
     else if (lp_ != nullptr) why = "the looped core (--loop-adapter)";
     else if (taps_on_) why = "DFlash2 taps";
-    else if (samp_on_) why = "a sampled head";
     else if (max_t_ < 3) why = "windows below 3 tokens (--spec 3)";
     else if (logpos_ != nullptr) why = "STRATA_METAL_LOGPOS";
     else return true;
@@ -3799,6 +3797,7 @@ void Window::gr_prewarm() {
 bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err) {
     if (gr_live_) { err = "metal chain: a chain is already running"; return false; }
     if (!gr_able(err)) return false;
+    if (samp_on_) { err = "metal chain: the head samples (the request is not greedy)"; return false; }
     if (Tn < 1 || Tn > 3 || p + Tn + 8 >= max_cells_) { err = "metal chain: window out of range"; return false; }
     gr_init();
     if (active_ != 0) activate(0);
@@ -3847,7 +3846,7 @@ bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, 
     cx_->commit_cb(cb);
     gr_fly_.push_back({cb, Tn, gr_round_, now_ms()});
     gr_live_ = true;
-    gr_used_sel_ = sel;
+    if (sel) qdirty_ = true;
     gstat_.last_end = 0;
     ++gstat_.chains;
     gstat_.wall_ms -= now_ms();
@@ -3963,6 +3962,14 @@ bool Window::gr_submit(int Tn, const GrLimits& lim, std::string& err) {
     const int64_t pn = gr_p_ + gr_a_ + 1;
     if (Tn < 1 || Tn > 3 || pn + Tn + 8 >= max_cells_) { err = "metal chain: window out of range"; return false; }
     const bool sel = gr_sel(pn, Tn);
+    // Window::run's rule: a window within the budget reads qids_ as the identity, and a window that selected left it dirty.
+    // Round r has passed its verify window (its outputs are in the ring) and its draft reads its own list: rewritten now.
+    if (sel) qdirty_ = true;
+    else if (qdirty_) {
+        for (int t = 0; t < MAXT; ++t)
+            for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
+        qdirty_ = false;
+    }
     void* cb = nullptr;
     if (gr_pre_round_ == gr_round_ + 1) std::swap(cb, gr_pre_[Tn][sel ? 1 : 0]);
     if (cb == nullptr) {
@@ -3986,7 +3993,6 @@ bool Window::gr_submit(int Tn, const GrLimits& lim, std::string& err) {
     gr_W_[1] = gr_nd_[0];
     gr_W_[2] = gr_nd_[1];
     gr_hp_ ^= 1;
-    gr_used_sel_ = gr_used_sel_ || sel;
     const double tg = now_ms();
     if (!gr_gather(Tn, err)) return false;
     gstat_.gather_ms += now_ms() - tg;
@@ -4011,7 +4017,6 @@ bool Window::gr_end(int32_t* drafts, float* probs, float min_p, std::string& err
     for (int t = 0; t < MAXT; ++t) last_tokens_[t] = t < 3 ? gr_W_[t] : 0;
     last_head_ = true;
     head_rows_ = gr_T_;
-    if (gr_used_sel_) qdirty_ = true;
     // the last round's drafts as Window::mtp_draft hands them over (MtpDrafter::draft zero-fills past the first below min_p)
     int n = 0;
     for (int j = 0; j < 2; ++j) {

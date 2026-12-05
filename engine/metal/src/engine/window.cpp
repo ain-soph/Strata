@@ -1389,8 +1389,12 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
     int L = 16, Rr = 1, S = 4, K = 1;
-    if (n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
-    else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
+    // the tiles were tuned at Flash-Next's widths (hidden 2560: the mixer outputs K 6144, the shared down K 640).
+    // STRATA_METAL_GEMV_GEO=1 states them by role (K >= 2 hidden, K = the expert width): the same tiles for Flash-Next, Qwen4's
+    // 4096-wide mixer outputs and 512-wide shared down get them too (a different lane / K split: not bitwise to the literal rule)
+    static const bool geo_tiles = [] { const char* e = std::getenv("STRATA_METAL_GEMV_GEO"); return e && std::string(e) == "1"; }();
+    if (geo_tiles ? n_in >= 2 * N : n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
+    else if (geo_tiles ? n_in == NFF : n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
     static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
     if (gyro_dense_ && gyro_tiles && ntok >= 2) {

@@ -261,6 +261,12 @@ int metal_iq_dec_opt() {
 // STRATA_METAL_DOWN_COMB (default on; =0 off): the routed down and moe_combine_sh2 in one dispatch (moe_dcomb.metal
 // moe_down_comb: the last threadgroup of a row block combines it), one barrier group a layer fewer; bitwise the same bo.
 // M5 Ultra, Flash-Next AD-4.27, c=1 decode 151.5 -> 153.4 tok/s (+1.2 %), prefill unchanged (2026-11-23 A/B).
+// the down types moe_dcomb.metal instantiates: IQ4_NL (Flash-Next), and in a library built with STRATA_KQ_DOWN the K-quant / IQ4_XS
+// / IQ3_S downs (Qwen4 UD-Q6_K_XL: Q6_K; their moe_down host names are moe_down_k / moe_down, the same bodies)
+bool dcomb_type(int t) {
+    return t == ref::IQ4_NL || t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
+           t == ref::IQ4_XS || t == ref::IQ3_S;
+}
 bool metal_down_comb() {
     static const bool on = !(std::getenv("STRATA_METAL_DOWN_COMB") && std::string(std::getenv("STRATA_METAL_DOWN_COMB")) == "0");
     return on;
@@ -1980,7 +1986,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac_dn, dnn + ak + (use_iq_dn && iqf16 ? "#if16" : ""));
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         // the combine folded into the down (moe_down_comb): the plain resident path with a combine to do
-        dcomb = need_bo && !m16 && !use_iq_dn && !stream_ && !hd && metal_down_comb() && td.type == ref::IQ4_NL &&
+        dcomb = need_bo && !m16 && !use_iq_dn && !stream_ && !hd && metal_down_comb() && dcomb_type(td.type) &&
                 (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4 && ntok <= MAXT && a.gx_dn <= DCNT_N;
         if (dcomb) {
             const std::string dcn = "moe_down_comb_" + std::to_string(td.type) + "_" + std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
@@ -4553,12 +4559,13 @@ void set_batch_slots(int n) { g_slot_cap = n > 0 ? std::min(n, 8) : 0; }
 void set_dump_routing(const char* path) { g_dump_routing_path = path ? path : ""; }   // before the window starts (--dump-routing)
 // --prefill auto (generate.cpp).  The Metal prompt path never borrows expert-cache slots, but auto took the CUDA fallback for
 // "nothing lendable" (1024 tokens a call): every prompt() call was one Metal chunk, so the next chunk's embedding and PLE rows
-// (the hostpipe) never ran beside the GPU.  Auto keeps the buffers it always had (1024 rows, or STRATA_METAL_PROMPT_CHUNK) and
-// hands each call 4 of them.  M5 Ultra, Flash-Next AD-4.27, resident, --batch 2: prefill 1,854 -> 2,193 tok/s at 26K and
-// 1,999 -> 2,222 at 116K, the same peak memory, decode unchanged.
+// (the hostpipe) never ran beside the GPU.  Auto now hands each call 4 prompt chunks of 2048 rows (the Metal prompt path's own
+// default; STRATA_METAL_PROMPT_CHUNK sets the rows).  M5 Ultra, resident: Flash-Next AD-4.27 --batch 2 prefill 1,854 -> 2,193 tok/s
+// at 26K (1024 rows) and +13 % more at 2048 rows; Qwen4-35B-A3B UD-Q6_K_XL 26K / 116K 4,830 / 4,714 (1024 rows) -> 5,326 / 5,410
+// (2048 rows) against 4,968 / 4,857 for upstream's 1024-token calls; outputs bit-identical.
 int64_t prompt_chunk_for_auto() {
     const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
-    g_prompt_chunk_auto = 1024;
+    g_prompt_chunk_auto = 2048;
     const int c = std::max(64, std::min(8192, e ? std::atoi(e) : g_prompt_chunk_auto));
     std::fprintf(stderr, "strata metal: --prefill auto: %d-token calls of %d-row prompt chunks (the next chunk's host rows "
                          "beside the GPU)\n", 4 * c, c);

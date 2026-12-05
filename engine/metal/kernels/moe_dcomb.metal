@@ -9,6 +9,27 @@
 // two dies).  Buffers 0..5 as moe_down's (no arena), 6 ysh, 7 sg (one logit a token), 8 bo, 9 the counters (one uint a
 // row block at a 128-byte stride, DCOMB_STRIDE uints: no two row blocks share a cache line; zero between dispatches;
 // the host keeps the grid's x <= 256).  Threadgroups past the group count (grid y > ng) leave at once, before counting.
+// m (1..4) tokens' rows of one expert group: the body moe_down's host name stands for (the K-quant downs take moe_down_k's,
+// dn_body_k with h read raw; the rest moe_down's dn_body)
+template <int F, int LPR, int NR, typename YP>
+static inline void dnc_rows(device const uchar* d0, device const float* h, device const float* hs16, YP ye, device const int* plan,
+                            int c, int m, int row0, int li, constant MoeArgs& a, threadgroup const uint* tab) {
+#ifdef STRATA_KQ_DOWN
+    if constexpr (F == T_Q2_K || F == T_Q3_K || F == T_Q4_K || F == T_Q5_K || F == T_Q6_K) {
+        if (m == 4) dn_body_k<F, LPR, NR, 4, YP>(d0, h, ye, plan, c, row0, li, a, tab);
+        else if (m == 3) dn_body_k<F, LPR, NR, 3, YP>(d0, h, ye, plan, c, row0, li, a, tab);
+        else if (m == 2) dn_body_k<F, LPR, NR, 2, YP>(d0, h, ye, plan, c, row0, li, a, tab);
+        else dn_body_k<F, LPR, NR, 1, YP>(d0, h, ye, plan, c, row0, li, a, tab);
+    } else
+#endif
+    {
+        if (m == 4) dn_body<F, LPR, NR, 4, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+        else if (m == 3) dn_body<F, LPR, NR, 3, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+        else if (m == 2) dn_body<F, LPR, NR, 2, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+        else dn_body<F, LPR, NR, 1, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab);
+    }
+}
+
 template <int F, int LPR, int NR, int SG>
 kernel void moe_down_comb(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
                           device coherent(device) float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
@@ -33,20 +54,9 @@ kernel void moe_down_comb(device const uchar* W [[buffer(0)]], device const floa
         const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
         device const uchar* d0 = W + ex * a.d_stride + a.down_off + (ulong)row0 * a.d_row;
         typedef device coherent(device) float* YP;
-        switch (ne) {
-            case 1: dn_body<F, LPR, NR, 1, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-            case 2: dn_body<F, LPR, NR, 2, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-            case 3: dn_body<F, LPR, NR, 3, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-            case 4: dn_body<F, LPR, NR, 4, YP>(d0, h, hs16, ye, plan, c, row0, li, a, tab); break;
-            default:
-                for (int k = 0; k < ne; k += 4) {
-                    const int m = min(4, ne - k);
-                    if (m == 4) dn_body<F, LPR, NR, 4, YP>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                    else if (m == 3) dn_body<F, LPR, NR, 3, YP>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                    else if (m == 2) dn_body<F, LPR, NR, 2, YP>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                    else dn_body<F, LPR, NR, 1, YP>(d0, h, hs16, ye, plan, c + k, row0, li, a, tab);
-                }
-        }
+        if (ne >= 1 && ne <= 4) dnc_rows<F, LPR, NR, YP>(d0, h, hs16, ye, plan, c, ne, row0, li, a, tab);   // (moe_down's switch)
+        else
+            for (int k = 0; k < ne; k += 4) dnc_rows<F, LPR, NR, YP>(d0, h, hs16, ye, plan, c + k, min(4, ne - k), row0, li, a, tab);
     }
     // every thread's ye writes are committed before thread 0 signals (router_route's sequence)
     threadgroup_barrier(mem_flags::mem_device);
@@ -76,3 +86,7 @@ kernel void moe_down_comb(device const uchar* W [[buffer(0)]], device const floa
 #define DNC_(F, L, R, S) template [[host_name("moe_down_comb_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down_comb<F, L, R, S>) moe_down_comb<F, L, R, S>;
 #define DNC(F, L, R, S) DNC_(F, L, R, S)
 DNC(T_IQ4_NL, 4, 2, 4) DNC(T_IQ4_NL, 4, 1, 4) DNC(T_IQ4_NL, 8, 2, 4) DNC(T_IQ4_NL, 8, 1, 4)
+#ifdef STRATA_KQ_DOWN   // the K-quant / IQ4_XS / IQ3_S downs (Qwen4 UD-Q6_K_XL: Q6_K): only in a library built with them (window.cpp kq_down_prelude)
+#define DNC_SET(F) DNC(F, 4, 2, 4) DNC(F, 4, 1, 4) DNC(F, 8, 2, 4) DNC(F, 8, 1, 4)
+DNC_SET(T_Q2_K) DNC_SET(T_Q3_K) DNC_SET(T_Q4_K) DNC_SET(T_Q5_K) DNC_SET(T_Q6_K) DNC_SET(T_IQ4_XS) DNC_SET(T_IQ3_S)
+#endif

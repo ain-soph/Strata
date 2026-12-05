@@ -85,15 +85,17 @@ bool Window::pc_setup(int C) {
         auto dn_ok = [](int t) { return t == ref::Q5_1 || t == ref::Q8_0 || t == ref::Q5_0 || t == ref::IQ4_NL || t == ref::Q2_0 || t == ref::IQ3_XXS ||
                                         t == ref::NVFP4 || t == ref::Q2_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q3_K ||
                                         t == ref::IQ4_XS || t == ref::IQ3_S; };   // (the last seven: Q4-KQ, UD downs at widths divisible by 256)
-        bool types_ok = true;
+        bool types_ok = true, all_q6k = true;   // (all_q6k: the Q6_K-only group sizes 5..8 exist, moe_mm.metal mm_gu6 / mm_down6)
         for (int l = 0; l < G_NL && types_ok; ++l) {
             const std::string bl = "blk." + std::to_string(l) + ".";
             types_ok = gu_ok(T(bl + "ffn_gate_exps.weight").type) && gu_ok(T(bl + "ffn_up_exps.weight").type) && dn_ok(T(bl + "ffn_down_exps.weight").type);
+            all_q6k = all_q6k && T(bl + "ffn_gate_exps.weight").type == ref::Q6_K && T(bl + "ffn_up_exps.weight").type == ref::Q6_K &&
+                      T(bl + "ffn_down_exps.weight").type == ref::Q6_K;
         }
         const char* e6 = std::getenv("STRATA_PROMPT_V6");
-        const int ms = types_ok ? (e6 ? std::atoi(e6) : 4) : 0;   // on by default (STRATA_PROMPT_V6=0 off, 2..4 = the group size)
+        const int ms = types_ok ? (e6 ? std::atoi(e6) : 4) : 0;   // on by default (STRATA_PROMPT_V6=0 off, 2..4 = the group size; Q6_K experts also 5, 6, 8)
         if (ms >= 2) {
-            b.v6 = true; b.ms = std::min(ms, 4); b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
+            b.v6 = true; b.ms = std::min(ms, all_q6k && ms != 7 ? 8 : 4); b.tm = 16; b.gu3[0] = b.dn3[0] = 16;   // (Q6_K: 2..6 or 8)
             if (!std::getenv("STRATA_PROMPT_GU")) { b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4; }   // measured (moe_mm_parity, T 2048): the accumulators of MS subtiles x gate/up need the narrow tile
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }

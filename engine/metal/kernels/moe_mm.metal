@@ -1487,6 +1487,14 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
     auto accu2 = MM6_DST;
     auto accg3 = MM6_DST;
     auto accu3 = MM6_DST;
+    auto accg4 = MM6_DST;   // (MS 5..8, ain-soph fork: one tile covers an expert's 65..128 rows, its weights decoded once)
+    auto accu4 = MM6_DST;
+    auto accg5 = MM6_DST;
+    auto accu5 = MM6_DST;
+    auto accg6 = MM6_DST;
+    auto accu6 = MM6_DST;
+    auto accg7 = MM6_DST;
+    auto accu7 = MM6_DST;
 #undef MM6_DST
     for (uint16_t i = 0; i < accg0.get_capacity(); ++i)
         if (accg0.is_valid_element(i)) {
@@ -1494,6 +1502,10 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             if (MS > 1) { accg1[i] = 0.0f; accu1[i] = 0.0f; }
             if (MS > 2) { accg2[i] = 0.0f; accu2[i] = 0.0f; }
             if (MS > 3) { accg3[i] = 0.0f; accu3[i] = 0.0f; }
+            if (MS > 4) { accg4[i] = 0.0f; accu4[i] = 0.0f; }
+            if (MS > 5) { accg5[i] = 0.0f; accu5[i] = 0.0f; }
+            if (MS > 6) { accg6[i] = 0.0f; accu6[i] = 0.0f; }
+            if (MS > 7) { accg7[i] = 0.0f; accu7[i] = 0.0f; }
         }
     for (int k0 = 0; k0 < int(a.n_embd); k0 += TK) {
         const uint16_t cap = rg.get_capacity(), half_cap = cap / 2;
@@ -1502,14 +1514,19 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             const auto ix = rg.get_multidimensional_index(i);
             const int k = k0 + ix[0], n = ix[1];
             half4 wg, wu, wg2, wu2;
-            W8<F>::run(g0 + ulong(n) * a.gu_row, k, tab, wg, wg2);
-            W8<F>::run(u0 + ulong(n) * a.gu_row, k, tab, wu, wu2);
+            if (mm_probe == 1) {   // bench probe: the weights not decoded (wrong values)
+                wg = wu = wg2 = wu2 = half4(half(k & 7) * 0.01h, half(n & 7) * 0.01h, 0.01h, 0.02h);
+            } else {
+                W8<F>::run(g0 + ulong(n) * a.gu_row, k, tab, wg, wg2);
+                W8<F>::run(u0 + ulong(n) * a.gu_row, k, tab, wu, wu2);
+            }
             rg[i] = wg.x; rg[i + 1] = wg.y; rg[i + 2] = wg.z; rg[i + 3] = wg.w;
             ru[i] = wu.x; ru[i + 1] = wu.y; ru[i + 2] = wu.z; ru[i + 3] = wu.w;
             const uint16_t j = i + half_cap;
             rg[j] = wg2.x; rg[j + 1] = wg2.y; rg[j + 2] = wg2.z; rg[j + 3] = wg2.w;
             ru[j] = wu2.x; ru[j + 1] = wu2.y; ru[j + 2] = wu2.z; ru[j + 3] = wu2.w;
         }
+        if (mm_probe == 2) continue;   // bench probe: no matrix multiply
         tA = tX.template slice<TK, TM>(k0, row0);
         op.run(tA, rg, accg0);
         op.run(tA, ru, accu0);
@@ -1528,6 +1545,13 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             op.run(tA, rg, accg3);
             op.run(tA, ru, accu3);
         }
+#define MM6_GUN(S, AG, AU) \
+        if (MS > S && nsub > S) { tA = tX.template slice<TK, TM>(k0, row0 + 16 * S); op.run(tA, rg, AG); op.run(tA, ru, AU); }
+        MM6_GUN(4, accg4, accu4)
+        MM6_GUN(5, accg5, accu5)
+        MM6_GUN(6, accg6, accu6)
+        MM6_GUN(7, accg7, accu7)
+#undef MM6_GUN
     }
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot[sg], dextents<int32_t, 2>(TN, TM));
 #define MM6_OUT(S, AG, AU) \
@@ -1546,6 +1570,10 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
     MM6_OUT(1, accg1, accu1)
     MM6_OUT(2, accg2, accu2)
     MM6_OUT(3, accg3, accu3)
+    MM6_OUT(4, accg4, accu4)
+    MM6_OUT(5, accg5, accu5)
+    MM6_OUT(6, accg6, accu6)
+    MM6_OUT(7, accg7, accu7)
 #undef MM6_OUT
 }
 
@@ -1571,6 +1599,10 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
     auto acc1 = MM6_DST;
     auto acc2 = MM6_DST;
     auto acc3 = MM6_DST;
+    auto acc4 = MM6_DST;
+    auto acc5 = MM6_DST;
+    auto acc6 = MM6_DST;
+    auto acc7 = MM6_DST;
 #undef MM6_DST
     for (uint16_t i = 0; i < acc0.get_capacity(); ++i)
         if (acc0.is_valid_element(i)) {
@@ -1578,6 +1610,10 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
             if (MS > 1) acc1[i] = 0.0f;
             if (MS > 2) acc2[i] = 0.0f;
             if (MS > 3) acc3[i] = 0.0f;
+            if (MS > 4) acc4[i] = 0.0f;
+            if (MS > 5) acc5[i] = 0.0f;
+            if (MS > 6) acc6[i] = 0.0f;
+            if (MS > 7) acc7[i] = 0.0f;
         }
     for (int k0 = 0; k0 < int(a.n_ff); k0 += TK) {
         const uint16_t half_cap = rw.get_capacity() / 2;
@@ -1585,22 +1621,32 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
         for (uint16_t i = 0; i < half_cap; i += 4) {
             const auto ix = rw.get_multidimensional_index(i);
             half4 w, w2;
-            W8<F>::run(w0 + ulong(ix[1]) * a.d_row, k0 + ix[0], tab, w, w2);
+            if (mm_probe == 1) w = w2 = half4(half(ix[0] & 7) * 0.01h, 0.01h, 0.02h, 0.03h);   // bench probe: not decoded
+            else W8<F>::run(w0 + ulong(ix[1]) * a.d_row, k0 + ix[0], tab, w, w2);
             rw[i] = w.x; rw[i + 1] = w.y; rw[i + 2] = w.z; rw[i + 3] = w.w;
             const uint16_t j = i + half_cap;
             rw[j] = w2.x; rw[j + 1] = w2.y; rw[j + 2] = w2.z; rw[j + 3] = w2.w;
         }
+        if (mm_probe == 2) continue;   // bench probe: no matrix multiply
         tA = tH.template slice<TK, TM>(k0, row0);
         op.run(tA, rw, acc0);
         if (MS > 1 && nsub > 1) { tA = tH.template slice<TK, TM>(k0, row0 + 16); op.run(tA, rw, acc1); }
         if (MS > 2 && nsub > 2) { tA = tH.template slice<TK, TM>(k0, row0 + 32); op.run(tA, rw, acc2); }
         if (MS > 3 && nsub > 3) { tA = tH.template slice<TK, TM>(k0, row0 + 48); op.run(tA, rw, acc3); }
+        if (MS > 4 && nsub > 4) { tA = tH.template slice<TK, TM>(k0, row0 + 64); op.run(tA, rw, acc4); }
+        if (MS > 5 && nsub > 5) { tA = tH.template slice<TK, TM>(k0, row0 + 80); op.run(tA, rw, acc5); }
+        if (MS > 6 && nsub > 6) { tA = tH.template slice<TK, TM>(k0, row0 + 96); op.run(tA, rw, acc6); }
+        if (MS > 7 && nsub > 7) { tA = tH.template slice<TK, TM>(k0, row0 + 112); op.run(tA, rw, acc7); }
     }
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(YE, dextents<int32_t, 2>(a.n_embd, 1 << 30));
     acc0.store(tY.slice(n0, row0));
     if (MS > 1 && nsub > 1) acc1.store(tY.slice(n0, row0 + 16));
     if (MS > 2 && nsub > 2) acc2.store(tY.slice(n0, row0 + 32));
     if (MS > 3 && nsub > 3) acc3.store(tY.slice(n0, row0 + 48));
+    if (MS > 4 && nsub > 4) acc4.store(tY.slice(n0, row0 + 64));
+    if (MS > 5 && nsub > 5) acc5.store(tY.slice(n0, row0 + 80));
+    if (MS > 6 && nsub > 6) acc6.store(tY.slice(n0, row0 + 96));
+    if (MS > 7 && nsub > 7) acc7.store(tY.slice(n0, row0 + 112));
 }
 
 #define MMGU6_(F, M, N, K, S) template [[host_name("mm_gu6_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu6<F, M, N, K, S>) mm_gu6<F, M, N, K, S>;
@@ -1614,8 +1660,11 @@ MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
 // the other sets' types (UD-IQ4_XS-v31, IQ3_S): the one tile shape the engine uses (MS 4; gate/up TN 16, down TN 32, SG 4)
 #define MM6_GU1(F) MMGU6(F, 4, 16, 32, 4)
 #define MM6_DN1(F) MMDN6(F, 4, 32, 32, 4)
+// Q6_K (Qwen4 UD-Q6_K_XL experts, ain-soph fork): larger groups, an expert's 65..128 rows in one tile (STRATA_PROMPT_V6=5..8)
+MMGU6(T_Q6_K, 5, 16, 32, 4) MMGU6(T_Q6_K, 6, 16, 32, 4) MMGU6(T_Q6_K, 8, 16, 32, 4)
 MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_NVFP4)
 MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_NVFP4)
 #ifdef STRATA_KQ_DOWN
 MM6_DN1(T_Q2_K) MM6_DN1(T_Q4_K) MM6_DN1(T_Q5_K) MM6_DN1(T_Q6_K) MM6_DN1(T_Q3_K) MM6_DN1(T_IQ4_XS) MM6_DN1(T_IQ3_S)
+MMDN6(T_Q6_K, 5, 32, 32, 4) MMDN6(T_Q6_K, 6, 32, 32, 4) MMDN6(T_Q6_K, 8, 32, 32, 4)
 #endif

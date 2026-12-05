@@ -18,6 +18,21 @@ Layout: dense tensors (attention, indexer, hyper-connections, shared expert, rou
 
 This is round-to-nearest, not GSQ: the plan picks the expert format by MEASURED draft acceptance (P0.3/P6), not
 by this file's reconstruction error, which is reported per tensor only as a sanity check. No model runs here.
+
+More expert formats (2026-12-05, the draft-layer quantization sweep) come from llama.cpp's own quantizers, called through
+the ggml library (ggml_quantize_chunk, no importance matrix: what llama-quantize does without --imatrix):
+
+    q4_k q5_k q6_k iq4_xs q5_0 q5_1 bf16 (bf16 = the checkpoint's bits)     and  q4_0g iq4_nlg q8_0g (ggml's versions)
+
+`--down FMT` gives the down experts their own format.  Default: the gate/up's, or - when the down's input width (the expert
+FFN width: Flash-Next 640) is not a multiple of the format's 256-value block - llama.cpp's fallback for such rows
+(q4_k -> q5_0, q5_k -> q5_1, q6_k -> q8_0, iq4_xs -> iq4_nl).  The ggml library: $STRATA_GGML_LIB, else Homebrew's
+libggml-base.
+
+`--experts-from GGUF`: the routed experts as another MTP head in llama.cpp's names carries them (an unsloth head,
+`blk.N.ffn_{gate,up,down}_exps.weight`), bytes unchanged: the gate and up rows of each expert are put together into the
+fused gate_up layout, the down as it is.  The dense tensors still come from --src (BF16), so the head differs from the
+others only in its experts.  The error report compares them with the BF16 originals.
 """
 from __future__ import annotations
 import sys
@@ -170,44 +185,167 @@ QUANT = {"q2_0": (q2_0, gguf.GGMLQuantizationType.Q2_0, 64, 18),
          "q8_0": (q8_0, gguf.GGMLQuantizationType.Q8_0, 32, 34)}
 
 
+# ------------------------------------------------------------------------------------------------ llama.cpp's quantizers (ggml)
+_GGML = None
+
+
+def ggml_lib():
+    """libggml-base through ctypes: ggml_quantize_chunk(type, src f32, dst, start, nrows, n_per_row, imatrix)."""
+    global _GGML
+    if _GGML is None:
+        import ctypes
+        import os
+        cands = [os.environ.get("STRATA_GGML_LIB") or "", "/opt/homebrew/lib/libggml-base.dylib", "/usr/local/lib/libggml-base.dylib",
+                 "/usr/local/lib/libggml-base.so", "/usr/lib/libggml-base.so"]
+        for c in cands:
+            if c and Path(c).exists():
+                lib = ctypes.CDLL(c)
+                lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+                lib.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                                                    ctypes.c_int64, ctypes.c_void_p]
+                lib.ggml_quantize_requires_imatrix.restype = ctypes.c_bool
+                lib.ggml_quantize_requires_imatrix.argtypes = [ctypes.c_int]
+                _GGML = lib
+                break
+        else:
+            raise SystemExit("mtp_pack: no ggml library for the llama.cpp formats (set STRATA_GGML_LIB to libggml-base)")
+    return _GGML
+
+
+def _ggml_quant(qtype: int, block: int, block_bytes: int):
+    def fn(w: np.ndarray) -> np.ndarray:
+        x = np.ascontiguousarray(w.reshape(-1, w.shape[-1]), dtype=np.float32)
+        rows, n = x.shape
+        out = np.empty(rows * (n // block) * block_bytes, dtype=np.uint8)
+        lib = ggml_lib()
+        if lib.ggml_quantize_requires_imatrix(qtype):
+            raise SystemExit(f"mtp_pack: ggml type {qtype} needs an importance matrix")
+        got = lib.ggml_quantize_chunk(qtype, x.ctypes.data, out.ctypes.data, 0, rows, n, None)
+        if got != out.size:
+            raise SystemExit(f"mtp_pack: ggml wrote {got} bytes, expected {out.size}")
+        return out
+    return fn
+
+
+def _bf16_bits(w: np.ndarray) -> np.ndarray:
+    """float32 values that came from BF16 -> the BF16 bits (exact: the low 16 bits are zero)"""
+    return (np.ascontiguousarray(w, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(-1)
+
+
+_T = gguf.GGMLQuantizationType
+for _name_, _t, _blk, _bb in (("q4_k", _T.Q4_K, 256, 144), ("q5_k", _T.Q5_K, 256, 176), ("q6_k", _T.Q6_K, 256, 210),
+                              ("iq4_xs", _T.IQ4_XS, 256, 136), ("q5_0", _T.Q5_0, 32, 22), ("q5_1", _T.Q5_1, 32, 24),
+                              ("q4_0g", _T.Q4_0, 32, 18), ("iq4_nlg", _T.IQ4_NL, 32, 18), ("q8_0g", _T.Q8_0, 32, 34)):
+    QUANT[_name_] = (_ggml_quant(int(_t), _blk, _bb), _t, _blk, _bb)
+QUANT["bf16"] = (_bf16_bits, _T.BF16, 1, 2)
+# llama.cpp's fallback for rows whose width is not a multiple of 256 (llama_tensor_get_type)
+FALLBACK = {"q4_k": "q5_0", "q5_k": "q5_1", "q6_k": "q8_0", "iq4_xs": "iq4_nlg"}
+
+
+def dequant_any(kind: str, blob: np.ndarray, n: int) -> np.ndarray:
+    if kind in ("q2_0", "q4_0", "iq4_nl", "q8_0"):
+        return dequant(kind, blob, n)
+    if kind == "bf16":
+        return (blob.view(np.uint16).astype(np.uint32) << 16).view(np.float32)[:n]
+    from strata_quants import dequantize
+    return np.asarray(dequantize(blob, QUANT[kind][1]), dtype=np.float32).reshape(-1)[:n]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", required=True, help="directory written by tools/mtp_fetch.py fetch")
     ap.add_argument("--experts", choices=sorted(QUANT), default="q2_0")
+    ap.add_argument("--down", choices=sorted(QUANT), help="the down experts' format (default: --experts, or llama.cpp's fallback "
+                                                         "for a width that is not a multiple of its block)")
+    ap.add_argument("--threads", type=int, default=8, help="experts quantized at once (the ggml formats)")
+    ap.add_argument("--experts-from", help="take the routed experts from this llama.cpp-named MTP GGUF (e.g. unsloth's)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check-experts", type=int, default=8, help="experts per tensor used for the error report")
     a = ap.parse_args()
     src = Path(a.src)
     manifest = json.loads((src / "mtp-manifest.json").read_text())
-    fn, qtype, block, block_bytes = QUANT[a.experts]
+    by_name = {t["name"]: t for t in manifest}
+    ext = None
+    if a.experts_from:
+        r = gguf.GGUFReader(a.experts_from)
+        ext = {}
+        for t in r.tensors:
+            for part in ("gate", "up", "down"):
+                if t.name.endswith(f".ffn_{part}_exps.weight"):
+                    ext[part] = t
+        if set(ext) != {"gate", "up", "down"} or ext["gate"].tensor_type != ext["up"].tensor_type:
+            raise SystemExit(f"{a.experts_from}: no ffn_gate/up/down_exps of one gate/up type")
+    fmt_of = {EXPERT_TENSORS[0]: a.experts}
+    dn_width = by_name[EXPERT_TENSORS[1]]["shape"][-1]
+    dn = a.down or a.experts
+    if not a.down and dn_width % QUANT[dn][2]:
+        dn = FALLBACK.get(dn, dn)
+    fmt_of[EXPERT_TENSORS[1]] = dn
     w = gguf.GGUFWriter(a.out, "qwen4exp-mtp")
     w.add_string("strata.mtp.source", "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors")
     w.add_string("strata.mtp.source_sha256", hashlib.sha256(
         json.dumps({t["name"]: t["sha256"] for t in manifest}, sort_keys=True).encode()).hexdigest())
-    w.add_string("strata.mtp.expert_format", a.experts)
-    qdesc = {"q2_0": "per-block MSE scale search", "iq4_nl": "IQ4_NL least-squares scale search"}.get(a.experts, "ggml reference")
-    w.add_string("strata.mtp.expert_quantizer", qdesc)
+    if ext is not None:
+        w.add_string("strata.mtp.expert_format", "from " + Path(a.experts_from).name)
+    else:
+        w.add_string("strata.mtp.expert_format", a.experts if dn == a.experts else f"{a.experts}/{dn}")
+    qdesc = {"q2_0": "per-block MSE scale search", "iq4_nl": "IQ4_NL least-squares scale search", "bf16": "none (the checkpoint's BF16)"}
+    w.add_string("strata.mtp.expert_quantizer", "; ".join(sorted({qdesc.get(f, "ggml reference" if f in ("q4_0", "q8_0") else
+                                                                  "llama.cpp ggml_quantize_chunk, no imatrix") for f in (a.experts, dn)})))
     report = []
     for t in sorted(manifest, key=lambda t: t["name"]):
         name, shape = t["name"], t["shape"]
         t0 = time.time()
-        if name in EXPERT_TENSORS:
+        if name in EXPERT_TENSORS and ext is not None:
+            raw = np.memmap(src / t["file"], dtype="<u2", mode="r", shape=tuple(shape))
+            x = _Experts(raw)
+            ne = shape[0]
+            if name == EXPERT_TENSORS[0]:
+                g, u = (np.asarray(ext[k].data).reshape(ne, -1) for k in ("gate", "up"))
+                blob = np.concatenate([g, u], axis=1).reshape(-1)
+                qt = ext["gate"].tensor_type
+            else:
+                blob = np.asarray(ext["down"].data).reshape(-1)
+                qt = ext["down"].tensor_type
+            per = blob.size // ne
+            errs = []
+            from strata_quants import dequantize
+            for e in range(min(a.check_experts, ne)):
+                ref = x[e].reshape(-1)
+                got = np.asarray(dequantize(blob[e * per:(e + 1) * per].copy(), qt), dtype=np.float32).reshape(-1)[:ref.size]
+                errs.append(float(np.sqrt(((got - ref) ** 2).mean()) / (np.sqrt((ref ** 2).mean()) + 1e-12)))
+            bs, bb = gguf.GGML_QUANT_SIZES[qt]
+            w.add_tensor(name, blob, raw_shape=list(shape[:-1]) + [shape[-1] // bs * bb], raw_dtype=qt)
+            report.append({"tensor": name, "format": gguf.GGMLQuantizationType(qt).name.lower() + " (from " + Path(a.experts_from).name + ")",
+                           "bytes": int(blob.size), "relative_rms_error_first_experts": round(float(np.mean(errs)), 5),
+                           "seconds": round(time.time() - t0, 1)})
+        elif name in EXPERT_TENSORS:
             # Streamed one expert at a time from a read-only view: the fused gate_up tensor alone is 6.7 GB as
             # float32, so it is never materialized whole.
+            kind = fmt_of[name]
+            fn, qtype, block, block_bytes = QUANT[kind]
             raw = np.memmap(src / t["file"], dtype="<u2", mode="r", shape=tuple(shape))
             x = _Experts(raw)
             if shape[-1] % block:
-                raise ValueError(f"{name}: inner dim {shape[-1]} not a multiple of {block}")
-            parts = [fn(x[e]) for e in range(shape[0])]            # one expert at a time bounds memory
+                raise ValueError(f"{name}: inner dim {shape[-1]} not a multiple of {block} ({kind}); give --down")
+            if kind in ("q2_0", "q4_0", "iq4_nl", "q8_0"):
+                parts = [fn(x[e]) for e in range(shape[0])]            # one expert at a time bounds memory
+            else:                                                      # ggml releases the GIL: experts in parallel
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max(1, a.threads)) as ex:
+                    parts = list(ex.map(lambda e: fn(x[e]), range(shape[0])))
             blob = np.concatenate(parts)
             errs = []
             for e in range(min(a.check_experts, shape[0])):
                 ref = x[e].reshape(-1)
-                got = dequant(a.experts, parts[e], ref.size)
+                got = dequant_any(kind, parts[e], ref.size)
                 errs.append(float(np.sqrt(((got - ref) ** 2).mean()) / (np.sqrt((ref ** 2).mean()) + 1e-12)))
             # the writer takes the quantized bytes with the ELEMENT shape; ggml order is innermost-first.
-            w.add_tensor(name, blob, raw_shape=list(shape[:-1]) + [shape[-1] // block * block_bytes], raw_dtype=qtype)
-            report.append({"tensor": name, "format": a.experts, "bytes": int(blob.size),
+            if kind == "bf16":
+                w.add_tensor(name, blob.view(np.uint16).reshape(shape), raw_dtype=qtype)
+            else:
+                w.add_tensor(name, blob, raw_shape=list(shape[:-1]) + [shape[-1] // block * block_bytes], raw_dtype=qtype)
+            report.append({"tensor": name, "format": kind, "bytes": int(blob.size),
                            "relative_rms_error_first_experts": round(float(np.mean(errs)), 5),
                            "seconds": round(time.time() - t0, 1)})
         elif len(shape) == 1:

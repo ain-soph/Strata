@@ -44,6 +44,7 @@ struct Context::Impl {
     std::vector<id<MTLLibrary>> libs;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
+    id<MTLSharedEvent> chain_ev = nil;   // encode_cb's waits (GPU-driven rounds: the host's PLE rows are in place)
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
     // next command buffer waits before it starts (M5 Ultra: 0.9-1.1 s between commit and GPUStartTime; M5 Max, Q2_0, a 21-token
     // follow-up: prompt 155 ms after a gap of 1 s or less, 440 ms after 2-4 s): an agent's turn after a tool call paid it in its
@@ -667,6 +668,69 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
+
+void* Context::encode_cb(const std::vector<Dispatch>& ds, const std::vector<std::pair<size_t, uint64_t>>& waits) {
+    seg_tm_.n_dis_plain += ds.size();
+    @autoreleasepool {
+        if (impl_->chain_ev == nil) impl_->chain_ev = [impl_->dev newSharedEvent];
+        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        size_t wi = 0;
+        bool first = true;
+        for (size_t i = 0; i < ds.size(); ++i) {
+            if (wi < waits.size() && waits[wi].first == i) {
+                [enc endEncoding];
+                [cb encodeWaitForEvent:impl_->chain_ev value:waits[wi].second];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                ++wi;
+                first = true;
+            }
+            if (!first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            first = false;
+            encode(enc, ds[i]);
+        }
+        [enc endEncoding];
+        return (__bridge_retained void*) cb;
+    }
+}
+void Context::commit_cb(void* token) {
+    impl_->commit_residency_if_dirty();
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) token;
+    [cb commit];
+    impl_->touch();
+}
+void Context::drop_cb(void* token) {
+    if (token == nullptr) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>) token;
+        (void) cb;
+    }
+}
+bool Context::cb_done(void* token) {
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) token;
+    return cb.status >= MTLCommandBufferStatusCompleted;
+}
+bool Context::cb_wait(void* token, double* gpu_start, double* gpu_end) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>) token;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (cb.status < MTLCommandBufferStatusCompleted &&
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+        if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "mtl: chained command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+            return false;
+        }
+        if (gpu_start) *gpu_start = cb.GPUStartTime;
+        if (gpu_end) *gpu_end = cb.GPUEndTime;
+        return true;
+    }
+}
+void Context::chain_signal(uint64_t v) {
+    if (impl_->chain_ev == nil) impl_->chain_ev = [impl_->dev newSharedEvent];
+    impl_->chain_ev.signaledValue = v;
+}
+uint64_t Context::chain_value() const { return impl_->chain_ev == nil ? 0 : impl_->chain_ev.signaledValue; }
 
 void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     seg_tm_.n_dis_plain += ds.size();

@@ -232,6 +232,7 @@ struct PromptBufs {
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     int ms = 1;
+    int v7gu = 0, v7dn = 0;      // Q6_K experts (ain-soph fork): mm_gu7 / mm_down7 row-split tiles of this width (0 = v6's kernel)
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     int C = 0, maxrows = 0, tm = 16;   // tm: the expert plan's tile height
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0, hidden_ms = 0, emb_ms = 0, ple_ms = 0;   // hidden_ms: the host rows computed beside the GPU (pc_host_rows)

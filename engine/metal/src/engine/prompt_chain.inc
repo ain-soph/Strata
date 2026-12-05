@@ -98,6 +98,18 @@ bool Window::pc_setup(int C) {
             b.v6 = true; b.ms = std::min(ms, all_q6k && ms != 7 ? 8 : 4); b.tm = 16; b.gu3[0] = b.dn3[0] = 16;   // (Q6_K: 2..6 or 8)
             if (!std::getenv("STRATA_PROMPT_GU")) { b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4; }   // measured (moe_mm_parity, T 2048): the accumulators of MS subtiles x gate/up need the narrow tile
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
+            // Q6_K experts (ain-soph fork): v7 = the group's MS simdgroups split its 16-row subtiles and share ONE threadgroup
+            // decode of a TN x 32 weight block a k step (moe_mm.metal mm_gu7 / mm_down7; bitwise v6's outputs).
+            // STRATA_PROMPT_V7=GU_TN,DN_TN (0 = off); the default comes from moe_mm_parity --bench / e2e prefill (opt/mmgu6-*.md)
+            if (all_q6k) {
+                int vg = 32, vd = 64, vms = 8;   // s12 (T 2048, 256 experts): gate/up 1966 -> 1366 us, down 694 -> 666 us
+                if (const char* e7 = std::getenv("STRATA_PROMPT_V7")) { vg = vd = 0; std::sscanf(e7, "%d,%d", &vg, &vd); vms = b.ms; }
+                else if (e6) vms = b.ms;
+                auto ok7 = [](int tn, int lo) { return tn == lo || tn == 2 * lo; };
+                if (vg && !ok7(vg, 32)) vg = 0;
+                if (vd && !ok7(vd, 64)) vd = 0;
+                if ((vg || vd) && (vms == 4 || vms == 6 || vms == 8)) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
+            }
         }
     }
     if (b.dn3[0] != b.tm) { std::fprintf(stderr, "strata metal: STRATA_PROMPT_GU/DN tile heights differ: using %d for both\n", b.tm); b.dn3[0] = b.tm; }
@@ -469,8 +481,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
-                        (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
-                        (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
+                        (uint32_t) (b.v7gu ? moe_grid_x(NFF, b.v7gu) : b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
+                        (uint32_t) (b.v7dn ? moe_grid_x(N, b.v7dn) : b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
         const uint32_t nclr = (uint32_t) b.maxrows;
         D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
         D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -496,7 +508,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         auto tl3 = [](const int* t) { return std::to_string(t[0]) + "_" + std::to_string(t[1]) + "_" + std::to_string(t[2]) + "_" + std::to_string(t[3]); };
         mtl::Dispatch gu;
         if (b.v3e) {
-            const std::string fn = b.v6 ? "mm_gu6_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
+            const std::string fn = b.v7gu ? "mm_gu7_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.v7gu)
+                                 : b.v6 ? "mm_gu6_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
@@ -505,14 +518,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = b.v7gu ? 32 * b.ms : b.v3e ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
         if (hd) had_rows_ind(ds, b.lib, "pc:", b.HS, b.meta);
         mtl::Dispatch dn;
         if (b.v3e) {
-            const std::string fn = b.v6 ? "mm_down6_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
+            const std::string fn = b.v7dn ? "mm_down7_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.v7dn)
+                                 : b.v6 ? "mm_down6_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
@@ -520,7 +534,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v3e ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = b.v7dn ? 32 * b.ms : b.v3e ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);

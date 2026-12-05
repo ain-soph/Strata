@@ -370,8 +370,8 @@ template <> struct XD<T_Q2_K> {
     static inline void load(device const float* h, int u, thread float* xs, thread float* xsum) { XD<T_Q3_K>::load(h, u, xs, xsum); }
 };
 
-template <int F, int LPR, int NR, int NE>
-static inline void dn_body_k(device const uchar* d0, device const float* h, device float* ye, device const int* plan, int c,
+template <int F, int LPR, int NR, int NE, typename YP = device float*>   // (YP: moe_dcomb.metal writes ye device-coherent)
+static inline void dn_body_k(device const uchar* d0, device const float* h, YP ye, device const int* plan, int c,
                              int row0, int li, constant MoeArgs& a, threadgroup const uint* tab) {
     constexpr int UNIT = fmt<F>::UNIT;
     float ac[NR][NE];

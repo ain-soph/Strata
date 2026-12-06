@@ -20,6 +20,7 @@
 #include "ple_conv_kw.h"
 #include "stream.h"
 #include "geo.h"
+#include "pos_slots.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
@@ -531,7 +532,7 @@ private:
     void ple_cpu(int T);
     // how a window is encoded: Window::run's way (the default), or a GPU-driven round's (the PLE projections after layer 0, behind
     // a wait the caller puts at the index pushed to `waits`); everything else is the same encoding
-    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; };
+    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; };
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m);
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) { encode_window(ds, Tn, pos0, head, EncMode()); }
     void embed_all_rows(int ty);
@@ -784,17 +785,8 @@ private:
     // pos_patch alone (Window::run on the host, chain_next in msl/chain.metal on the GPU: the same formula; tests/chain_parity
     // checks the two, STRATA_METAL_ENC_CHECK=1 checks patched == freshly encoded at every cached window).  A new position-dependent
     // argument must be registered here, with its formula, or ENC_CHECK fails.
-    enum PosSlot : int {
-        POS_QSA = 0,     // QsaArgs {pos0 = p, 0, max_cells, n_tok = T, eps}: qsa_prep, qsa_topk, qsa_attn
-        POS_MERGE = 1,   // QsaArgs with n_tok = MAXT (the merge's plane stride): qsa_merge
-        POS_SCORE = 2,   // QsaArgs as POS_QSA, and the threadgroups grid[0] = ((p + T) / 4 + 1 + 7) / 8: qsa_score
-    };
-    struct PosVal { QsaArgs a; uint32_t grid0; bool grid; };
-    PosVal pos_patch(int slot, int64_t p, int Tn) const {
-        PosVal v{{(uint32_t) p, 0, (uint32_t) max_cells_, (uint32_t) (slot == POS_MERGE ? MAXT : Tn), eps_}, 0, slot == POS_SCORE};
-        if (v.grid) v.grid0 = (uint32_t) (((p + Tn) / 4 + 1 + 7) / 8);
-        return v;
-    }
+    using PosVal = strata_metal::PosVal;
+    PosVal pos_patch(int slot, int64_t p, int Tn) const { return strata_metal::pos_slot_value(slot, p, Tn, max_cells_, eps_, MAXT); }
     void pos_apply(std::vector<mtl::Dispatch>& ds, const std::vector<std::pair<int, int>>& slots, int64_t p, int Tn) const;
     void encode_run(Cached& cw, int Tn, int64_t pos0, bool head, int fold_n);
     void enc_check(const Cached& c, int Tn, int64_t pos0, bool head, int fold_n);
@@ -1803,7 +1795,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.grid[1] = ntok;
         d.tg[0] = 256;
         push(ds, d);
-        if (rec_) rec_->push_back({(int) ds.size() - 1, POS_QSA});
+        if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_QSA});
         mtl::Dispatch s;
         // (ttft-opt, K1) qsa_score_t: the key read once for all the window's rows (bitwise qsa_score's scores);
         // STRATA_METAL_QSA_SCORE_T=0 keeps qsa_score (a grid row per token)
@@ -1819,7 +1811,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
         if (sel) {
             push(ds, s);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, POS_SCORE});
+            if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_SCORE});
         }
         mtl::Dispatch k;
         // (ttft-opt, K9) STRATA_METAL_TOPK_AGG=0: the radix histogram without the simdgroup aggregation (function constant 10)
@@ -1849,7 +1841,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         } else if (sel) {
             push(ds, k);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, POS_QSA});
+            if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_QSA});
         }
         mtl::Dispatch at;
         at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
@@ -1861,7 +1853,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         at.grid[2] = ntok;
         at.tg[0] = 256;
         push(ds, at);
-        if (rec_) rec_->push_back({(int) ds.size() - 1, POS_QSA});
+        if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_QSA});
         mtl::Dispatch m;
         m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
         QsaArgs am = a;
@@ -1872,7 +1864,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         m.grid[1] = ntok;
         m.tg[0] = 256;
         push(ds, m);
-        if (rec_) rec_->push_back({(int) ds.size() - 1, POS_MERGE});
+        if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_MERGE});
         act_rot(ds, XQ_, G_QOUT, ntok);
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
         loop_lora(ds, l, kQsaO, XQ_.b, G_QOUT, bo_, 0, N, ntok);
@@ -2291,6 +2283,10 @@ void Window::ple_cpu(int Tn) {
     }
 }
 
+namespace {
+constexpr size_t NF_PARTS = 128, NF_OUT = 4 * MAXT * NF_PARTS;   // gnf_: argmax_part#nf's flags, then argmax_final#nf's per row
+}  // namespace
+
 // The window's dispatches from the PLE projections to the head: Window::run's encoding, and the only one (a GPU-driven round
 // encodes its window with this too).  The caller has set rec_ (the position slots), f16_enc_, cuts_ / cut_l_, nb_,
 // tk_split_now_ (part of the window key) and put any pending fold first; the embedding rows (R_) and the PLE table rows
@@ -2307,12 +2303,9 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
     if (ple_on_ && !m.ple_late) ple_proj();
     cur_inj_ = 0;
     layer(ds, 0, Tn, pos0);
-    if (ple_on_ && m.ple_late) {
-        if (m.waits) m.waits->push_back(ds.size());
-        ple_proj();
-    }
     if (ple_on_) {
-        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
+        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used).  It does not read emb_, pkey_
+        // or pval_: a GPU-driven round runs it before its PLE wait, beside the host's table read
         const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
         GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
         mtl::Dispatch d1;
@@ -2330,6 +2323,10 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
         d1.grid[1] = Tn;
         d1.tg[0] = 256;
         push(ds, d1);
+        if (m.ple_late) {
+            if (m.waits) m.waits->push_back(ds.size());
+            ple_proj();
+        }
         // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
         struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
         auto off = [&](const char* n) { return T(n).offset; };
@@ -2362,25 +2359,42 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
     const bool comb_last = comb_fused(G_NL - 1);
     gr_read(ds, "output_hc", true, XA_, true, Tn, raw_out, comb_last);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
-    if (head && nan_env_) {   // STRATA_METAL_NAN_AT (test hook): the row ninj_ names, written per window below
+    if (head && nan_env_) {   // STRATA_METAL_NAN_AT (test hook): the row ninj_ names (a round: the row its GrLim slot names)
         mtl::Dispatch d;
-        d.p = P(lnan_, "nan_rows", {}, "nan_rows");
-        d.args = {mtl::Arg::B(ninj_), mtl::Arg::B(lm_), mtl::Arg::V((uint32_t) n_vocab_)};
+        if (m.chain_head) {
+            d.p = P(lgr_, "chain_nan", {}, "chain_nan");
+            d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(glim_), mtl::Arg::B(lm_), mtl::Arg::V((uint32_t) n_vocab_)};
+        } else {
+            d.p = P(lnan_, "nan_rows", {}, "nan_rows");
+            d.args = {mtl::Arg::B(ninj_), mtl::Arg::B(lm_), mtl::Arg::V((uint32_t) n_vocab_)};
+        }
         d.grid[0] = (uint32_t) ((n_vocab_ + 255) / 256);
         d.tg[0] = 256;
         push(ds, d);
     }
     if (head) {
+        // a round's argmax also leaves each row's #879 fact (sample.metal ARG_NF: the host's bit test) in gnf_ for chain_accept
         ArgArgs a{(uint32_t) n_vocab_, 120};
         mtl::Dispatch d1, d2;
-        d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+        d1.p = m.chain_head ? P(lsmp_, "argmax_part", mtl::Constants().b(40, true), "argmax_part#nf") : P(lsmp_, "argmax_part", {}, "argmax_part");
         d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+        if (m.chain_head) d1.args.push_back(mtl::Arg::B(gnf_));
         d1.grid[0] = 120;
         d1.grid[1] = Tn;
         d1.tg[0] = 256;
         push(ds, d1);
-        d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+        if (m.chain_head && gr_logpos_ && Tn == 1) {   // STRATA_METAL_LOGPOS: row 0 to the round's host slot (beside the argmax)
+            mtl::Dispatch d;
+            d.p = P(lgr_, "chain_lpcopy", {}, "chain_lpcopy");
+            d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(lm_), mtl::Arg::B(glp_), mtl::Arg::V((uint32_t) n_vocab_)};
+            d.grid[0] = (uint32_t) ((n_vocab_ + 255) / 256);
+            d.tg[0] = 256;
+            nb_ = true;
+            push(ds, d);
+        }
+        d2.p = m.chain_head ? P(lsmp_, "argmax_final", mtl::Constants().b(40, true), "argmax_final#nf") : P(lsmp_, "argmax_final", {}, "argmax_final");
         d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+        if (m.chain_head) { d2.args.push_back(mtl::Arg::B(gnf_)); d2.args.push_back(mtl::Arg::B(gnf_, NF_OUT)); }
         d2.grid[0] = Tn;
         d2.tg[0] = 256;
         push(ds, d2);
@@ -2389,6 +2403,7 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
 
 // A cached window moved to position p: the registered slots' values (pos_patch).  The QsaArgs are the dispatch's last inline
 // argument (qsa_prep has the M-RoPE table bound after it).
+static_assert(sizeof(QsaArgs) == sizeof(strata_metal::PosQsa), "pos_slots.h PosQsa is QsaArgs");
 void Window::pos_apply(std::vector<mtl::Dispatch>& ds, const std::vector<std::pair<int, int>>& slots, int64_t p, int Tn) const {
     for (const auto& [i, slot] : slots) {
         mtl::Dispatch& d = ds[(size_t) i];
@@ -4175,7 +4190,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     {
         if (gr_mq_qa_ < 0) {   // (a GPU-driven round: chain_ids writes the lists from the round's own cells)
             int* ids = mqids_.as<int>() + (size_t) slot * G_BUD;
-            const int64_t first = std::max<int64_t>(0, cell0 - 2050);
+            const int64_t first = std::max<int64_t>(0, cell0 - (G_BUD - 1));   // (the draft layer's window: G_BUD cells)
             for (int64_t c = first; c <= cell0; ++c) ids[c - first] = (int) c;
         }
         mtl::Dispatch at;
@@ -4448,7 +4463,6 @@ enum : int { ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9
              ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39 };
 constexpr int RING_WORDS = 16;
 constexpr size_t LIM_SLOT = 256;                       // glim_: one GrLimDev a round, slot round & 3
-constexpr size_t NF_PARTS = 128, NF_OUT = 4 * MAXT * NF_PARTS;   // gnf_: argmax_part#nf's flags, then argmax_final#nf's per row
 // msl/chain.metal GrLim
 struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; };
 struct GrEmbArgs { uint32_t n, row_bytes, j; };
@@ -4565,98 +4579,26 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
             nb_ = true;
         }
     nb_ = false;
-    cur_inj_ = 0;
-    layer(ds, 0, Tn, pos0);
-    if (ple_on_) {
-        // layer 0's FFN write applied to R first (it does not read emb_: it runs before the wait, beside the host's table read),
-        // then the PLE projections (they read only emb_; Window::run has them first): the host's table rows arrive meanwhile
-        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
-        GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
-        mtl::Dispatch d1;
-        d1.p = P(lib_, k_norm(), {}, k_norm());
-        d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
-                   mtl::Arg::V(a)};
-        d1.grid[0] = HC;
-        d1.grid[1] = Tn;
-        d1.tg[0] = 256;
-        push(ds, d1);
-        v.waits.push_back(ds.size());
-        xprep(ds, emb_, XE_, N);
-        gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
-        nb_ = true;
-        gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
-        struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
-        auto off = [&](const char* n) { return T(n).offset; };
-        mtl::Dispatch g1, g2, g3, g4;
-        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
-        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
-        g1.grid[0] = HC; g1.grid[1] = Tn; g1.tg[0] = 256;
-        push(ds, g1);
-        g2.p = g1.p;
-        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
-        g2.grid[0] = HC; g2.grid[1] = Tn; g2.tg[0] = 256;
-        nb_ = true;
-        push(ds, g2);
-        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
-        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
-                   mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
-        g3.grid[0] = HC; g3.grid[1] = Tn; g3.tg[0] = 256;
-        push(ds, g3);
-        g4.p = P(lple_, "ple_conv_add", {}, "ple_conv_add");
-        g4.args = {mtl::Arg::B(pleHist_), mtl::Arg::B(normW_), kw_arg(), mtl::Arg::B(gated_), mtl::Arg::B(R_), mtl::Arg::V(pa)};
-        g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
-        push(ds, g4);
-    }
-    loop_layers(ds, Tn, pos0);
-    gr_read(ds, "output_hc", true, XA_, true, Tn);
-    gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
-    if (nan_env_) {   // STRATA_METAL_NAN_AT (test hook): the row the round's GrLim slot names
-        mtl::Dispatch d;
-        d.p = P(lgr_, "chain_nan", {}, "chain_nan");
-        d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(glim_), mtl::Arg::B(lm_), mtl::Arg::V((uint32_t) n_vocab_)};
-        d.grid[0] = (uint32_t) ((n_vocab_ + 255) / 256);
-        d.tg[0] = 256;
-        push(ds, d);
-    }
-    {
-        // the argmax with each row's #879 fact (sample.metal ARG_NF): argmax_final#nf leaves it in gnf_ for chain_accept
-        ArgArgs a{(uint32_t) n_vocab_, 120};
-        mtl::Dispatch d1, d2;
-        d1.p = P(lsmp_, "argmax_part", mtl::Constants().b(40, true), "argmax_part#nf");
-        d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a), mtl::Arg::B(gnf_)};
-        d1.grid[0] = 120;
-        d1.grid[1] = Tn;
-        d1.tg[0] = 256;
-        push(ds, d1);
-        if (gr_logpos_ && Tn == 1) {   // STRATA_METAL_LOGPOS: row 0 to the round's host slot (beside the argmax: both only read lm_)
-            mtl::Dispatch d;
-            d.p = P(lgr_, "chain_lpcopy", {}, "chain_lpcopy");
-            d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(lm_), mtl::Arg::B(glp_), mtl::Arg::V((uint32_t) n_vocab_)};
-            d.grid[0] = (uint32_t) ((n_vocab_ + 255) / 256);
-            d.tg[0] = 256;
-            nb_ = true;
-            push(ds, d);
-        }
-        d2.p = P(lsmp_, "argmax_final", mtl::Constants().b(40, true), "argmax_final#nf");
-        d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a), mtl::Arg::B(gnf_),
-                   mtl::Arg::B(gnf_, NF_OUT)};
-        d2.grid[0] = Tn;
-        d2.tg[0] = 256;
-        push(ds, d2);
-    }
+    // ---- the window: Window::run's encoding (encode_window), the PLE projections after layer 0 behind the host's event, the
+    // argmax with the #879 row flags (and the LOGPOS row copy)
+    EncMode em;
+    em.ple_late = true;
+    em.waits = &v.waits;
+    em.chain_head = true;
+    encode_window(ds, Tn, pos0, true, em);
     rec_ = nullptr;
     f16_enc_ = false;
     gr_nocommit_ = false;
     hp_ = hp_save;
-    // the window's QSA arguments from gctl_ (Window::run patches them inline per window): kind 0 the window's, 1 the merge's
-    // plane stride, 2 the score (its grid from gctl_ too)
-    for (const auto& [i, kind] : rec) {
+    // the window's position slots (pos_slots.h) bound to gctl_, where chain_next writes pos_slot_value for the next round (Window::run
+    // patches them inline instead): POS_QSA / POS_SCORE at CS_QA + 256 (T - 1), POS_MERGE at CS_QM, POS_SCORE's grid at CS_GRID + 16 (T - 1)
+    for (const auto& [i, slot] : rec) {
         mtl::Dispatch& d = ds[(size_t) i];
         mtl::Arg* qa = nullptr;
         for (auto& g : d.args)
             if (!g.bytes.empty()) qa = &g;
-        *qa = mtl::Arg::B(gctl_, kind == 1 ? CS_QM : CS_QA + 256 * (size_t) (Tn - 1));
-        if (kind == 2) {
+        *qa = mtl::Arg::B(gctl_, slot == strata_metal::POS_MERGE ? CS_QM : CS_QA + 256 * (size_t) (Tn - 1));
+        if (slot == strata_metal::POS_SCORE) {
             d.indirect = &gctl_;
             d.ind_off = CS_GRID + 16 * (size_t) (Tn - 1);
         }
@@ -4676,7 +4618,7 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
     one("chain_accept", {mtl::Arg::B(gctl_), mtl::Arg::B(tokout_), mtl::Arg::B(gring_), mtl::Arg::V(U1{(uint32_t) Tn}),
                          mtl::Arg::B(glim_), mtl::Arg::B(geos_), mtl::Arg::B(gnf_, NF_OUT)}, 1, 1, 32);
     if (gr_pubs_ == 3) v.sigs.push_back({ds.size(), 1});   // publish 1: the accepted count, the outputs, the mask
-    one("chain_ids", {mtl::Arg::B(gctl_), mtl::Arg::B(mqids_), mtl::Arg::V(U2{(uint32_t) G_BUD, 2050u})}, (G_BUD + 255) / 256, 2, 256);   // (mtp_encode: 2050)
+    one("chain_ids", {mtl::Arg::B(gctl_), mtl::Arg::B(mqids_), mtl::Arg::V(U2{(uint32_t) G_BUD, (uint32_t) (G_BUD - 1)})}, (G_BUD + 255) / 256, 2, 256);   // (mtp_encode's span)
     if (qsa_undo_ && Tn > 1)
         for (int qi = 0; qi < (int) tail_.size(); ++qi) {
             nb_ = true;

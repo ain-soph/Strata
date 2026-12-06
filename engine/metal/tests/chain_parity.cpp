@@ -14,6 +14,7 @@
 //                    the host signals
 // Exit status 0 when everything matches.
 #include "mtl_rt.h"
+#include "engine/pos_slots.h"
 #include "strata/core/serve_stop_bound.hpp"
 
 #include <algorithm>
@@ -276,16 +277,19 @@ int main() {
             for (int T = 1; T <= 3; ++T) {
                 const QsaArgs* q = (const QsaArgs*) (ctl.as<uint8_t>() + CS_QA + 256 * (T - 1));
                 const uint32_t* gr = (const uint32_t*) (ctl.as<uint8_t>() + CS_GRID + 16 * (T - 1));
-                // Window::run: the score grid ((pos0 + T) / 4 + 1 + 7) / 8, the QsaArgs {pos0, 0, max_cells, T, eps}
-                check(q->pos0 == (uint32_t) pn_ && q->pos_base == 0 && q->max_cells == (1u << 21) && q->n_tok == (uint32_t) T && q->eps == eps,
-                      "chain_next: QsaArgs", k * 10 + T);
-                check(gr[0] == (uint32_t) (((pn_ + T) / 4 + 1 + 7) / 8) && gr[1] == (uint32_t) T && gr[2] == 1, "chain_next: score grid", k * 10 + T);
+                // the host's one formula (pos_slots.h, Window::pos_patch): POS_QSA / POS_SCORE's QsaArgs and POS_SCORE's grid
+                const strata_metal::PosVal w = strata_metal::pos_slot_value(strata_metal::POS_SCORE, pn_, T, 1 << 21, eps, MAXT);
+                check(std::memcmp(q, &w.a, sizeof w.a) == 0, "chain_next: QsaArgs = pos_slot_value(POS_QSA / POS_SCORE)", k * 10 + T);
+                check(gr[0] == w.grid0 && gr[1] == (uint32_t) T && gr[2] == 1, "chain_next: score grid = pos_slot_value(POS_SCORE)", k * 10 + T);
             }
             const QsaArgs* qm = (const QsaArgs*) (ctl.as<uint8_t>() + CS_QM);
             const QsaArgs* mc1 = (const QsaArgs*) (ctl.as<uint8_t>() + CS_MC);
             const QsaArgs* mc2 = (const QsaArgs*) (ctl.as<uint8_t>() + CS_MC + 256);
-            check(qm->pos0 == (uint32_t) pn_ && qm->n_tok == MAXT && mc1->pos0 == (uint32_t) pn_ && mc1->n_tok == 1 && mc2->n_tok == 2,
-                  "chain_next: merge / catch-up QsaArgs", k);
+            const strata_metal::PosVal wm = strata_metal::pos_slot_value(strata_metal::POS_MERGE, pn_, 1, 1 << 21, eps, MAXT),
+                                       w1 = strata_metal::pos_slot_value(strata_metal::POS_QSA, pn_, 1, 1 << 21, eps, MAXT),
+                                       w2 = strata_metal::pos_slot_value(strata_metal::POS_QSA, pn_, 2, 1 << 21, eps, MAXT);
+            check(std::memcmp(qm, &wm.a, sizeof wm.a) == 0 && std::memcmp(mc1, &w1.a, sizeof w1.a) == 0 && std::memcmp(mc2, &w2.a, sizeof w2.a) == 0,
+                  "chain_next: merge / catch-up QsaArgs = pos_slot_value", k);
             bool iota_ok = true;
             for (uint32_t t = 0; t < MAXT; ++t)
                 for (uint32_t c = 0; c < BUD; ++c) iota_ok = iota_ok && qids.as<int32_t>()[t * BUD + c] == (int32_t) c;

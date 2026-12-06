@@ -75,9 +75,21 @@ int main(int argc, char** argv) {
         cx.run({t0}); cx.run({t1});
         const bool okk = same(ia, ib, 4 * (size_t) T * QB);
         fails += !okk;
-        std::printf("prompt  scores: swapped grid %s; top-k: aggregated histogram %s\n", ok ? "BITWISE" : "DIFFER", okk ? "BITWISE" : "DIFFER");
-        std::printf("prompt  T %d: qsa_score_mm %.2f ms -> swapped %.2f ms; qsa_topk %.2f ms -> aggregated %.2f ms\n", T,
-                    timeit({d0}), timeit({d1}), timeit({t0}), timeit({t1}));
+        // the split selection (qsa_topk_part_p + qsa_topk_merge_p) against qsa_topk
+        const int SLOT = (QB + 3) / 4 + 8, SMAX = (int) ((MB + 4095) / 4096);
+        struct { uint32_t nsplit, stride; } sp{(uint32_t) std::max(1u, ((pos + T) / 4 + 1 + 4095) / 4096), (uint32_t) (SMAX * SLOT)};
+        mtl::Buffer cand = cx.alloc(4 * (size_t) T * SMAX * SLOT), cnt = cx.alloc(4 * (size_t) T * SMAX);
+        mtl::Pipeline kp = cx.pipeline(lp, "qsa_topk_part_p"), km = cx.pipeline(lp, "qsa_topk_merge_p");
+        std::memset(ib.ptr, 0xff, 4 * (size_t) T * QB);
+        const auto p1 = D(kp, {mtl::Arg::B(sa), mtl::Arg::B(cand), mtl::Arg::B(cnt), mtl::Arg::V(a), mtl::Arg::V(sp)}, sp.nsplit, (uint32_t) T, 1024);
+        const auto p2 = D(km, {mtl::Arg::B(sa), mtl::Arg::B(cand), mtl::Arg::B(cnt), mtl::Arg::B(ib), mtl::Arg::V(a), mtl::Arg::V(sp)}, (uint32_t) T, 1, 1024);
+        cx.run({p1, p2});
+        const bool oks = same(ia, ib, 4 * (size_t) T * QB);
+        fails += !oks;
+        std::printf("prompt  scores: swapped grid %s; top-k: aggregated histogram %s; split (%u slices) %s\n", ok ? "BITWISE" : "DIFFER",
+                    okk ? "BITWISE" : "DIFFER", sp.nsplit, oks ? "BITWISE" : "DIFFER");
+        std::printf("prompt  T %d: qsa_score_mm %.2f ms -> swapped %.2f ms; qsa_topk %.2f ms -> aggregated %.2f ms -> split %.2f ms\n", T,
+                    timeit({d0}), timeit({d1}), timeit({t0}), timeit({t1}), timeit({p1, p2}));
     }
     // ---- decode: T = 1..3 rows at the end of the context
     for (int nt = 1; nt <= 3; ++nt) {
@@ -99,8 +111,20 @@ int main(int argc, char** argv) {
         cx.run({t0}); cx.run({t1});
         const bool okk = same(ia, ib, 4 * (size_t) nt * QB);
         fails += !okk;
-        std::printf("decode  T %d: qsa_score %.3f ms -> qsa_score_t %.3f ms (%s); qsa_topk2 %.3f ms -> aggregated %.3f ms (%s)\n", nt,
-                    timeit({d0}), timeit({d1}), ok ? "BITWISE" : "DIFFER", timeit({t0}), timeit({t1}), okk ? "BITWISE" : "DIFFER");
+        // the split selection (qsa_topk_part + qsa_topk_merge) against qsa_topk2
+        mtl::Pipeline kp = cx.pipeline(ld, "qsa_topk_part"), km = cx.pipeline(ld, "qsa_topk_merge");
+        const int SPLIT = 32, SLOT = (QB + 3) / 4 + 8;
+        mtl::Buffer cand = cx.alloc(4 * (size_t) nt * SPLIT * SLOT), cnt = cx.alloc(4 * (size_t) nt * SPLIT);
+        std::memset(ib.ptr, 0xff, 4 * (size_t) nt * QB);
+        const auto p1 = D(kp, {mtl::Arg::B(sa), mtl::Arg::B(cand), mtl::Arg::B(cnt), mtl::Arg::V(a)}, SPLIT, (uint32_t) nt, 1024);
+        auto p2 = D(km, {mtl::Arg::B(sa), mtl::Arg::B(cand), mtl::Arg::B(cnt), mtl::Arg::B(ib), mtl::Arg::V(a)}, (uint32_t) nt, 1, 1024);
+        p2.barrier = true;
+        cx.run({p1, p2});
+        const bool oks = same(ia, ib, 4 * (size_t) nt * QB);
+        fails += !oks;
+        std::printf("decode  T %d: qsa_score %.3f ms -> qsa_score_t %.3f ms (%s); qsa_topk2 %.3f ms -> aggregated %.3f ms (%s) -> split %.3f ms (%s)\n", nt,
+                    timeit({d0}), timeit({d1}), ok ? "BITWISE" : "DIFFER", timeit({t0}), timeit({t1}), okk ? "BITWISE" : "DIFFER",
+                    timeit({p1, p2}), oks ? "BITWISE" : "DIFFER");
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

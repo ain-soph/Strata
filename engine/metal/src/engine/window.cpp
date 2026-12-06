@@ -210,6 +210,7 @@ constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS
               G_ZV = geo::ZV, G_GDNF = geo::GDN_FUSED, G_QH = geo::QH, G_QKV = geo::QKV, G_QD = geo::QD, G_IH = geo::IH, G_ID = geo::ID,
               G_BUD = geo::BUD, G_QCHUNKS = geo::QCHUNKS, G_QCHUNKS2 = geo::QCHUNKS2, G_QPREP = geo::QPREP, G_HCD = geo::HCD, G_QFULL = geo::QFULL, G_QOUT = geo::QOUT,
               G_KV = geo::KV, G_IQR = geo::IQR;
+constexpr int kTopkSplit = 32, kTopkSlot = (G_BUD + 3) / 4 + 8;   // (ttft-opt) qsa2.metal TOPK_SPLIT / TOPK_SLOT
 // bytes of the running state of one sequence, per layer
 constexpr size_t GST_B = (size_t) 4 * G_SS * G_HV * G_SS;                       // GDN recurrence
 constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              // GDN conv history
@@ -372,6 +373,8 @@ struct PromptBufs {
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
     mtl::Buffer ids_all, wts_all;   // --dump-routing: every layer's routed ids / weights, [G_NL][C][TOPK]
+    mtl::Buffer tkcand, tkcnt;      // (ttft-opt) qsa_topk_part_p / _merge_p: [C][tk_smax][slot] candidates, [C][tk_smax] counts
+    int tk_smax = 0;
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -633,7 +636,7 @@ private:
     float eps_ = 1e-6f;
     // buffers
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
-        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
+        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_, rcnt_, dcnt_;
     mtl::Buffer rids_all_, rwts_all_;   // --dump-routing: every layer's routed ids / weights, [G_NL][MAXT][TOPK]
     bool dump_rt_ = false;              // ... on (resident windows)
@@ -1145,7 +1148,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
-    scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD); part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
+    scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD);
+    tkcand_ = A(4 * (size_t) MAXT * kTopkSplit * kTopkSlot); tkcnt_ = A(4 * (size_t) MAXT * kTopkSplit);   // (ttft-opt) qsa_topk_part / _merge part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
     cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
@@ -1700,7 +1704,25 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
         k.grid[0] = ntok;
         k.tg[0] = 1024;
-        if (sel) {
+        // (ttft-opt) the selection split over the context (qsa2.metal qsa_topk_part + qsa_topk_merge, bitwise qsa_topk2's ids):
+        // STRATA_METAL_TOPK_SPLIT=0 keeps qsa_topk2 (one threadgroup a row)
+        static const bool topk_split = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
+        if (sel && topk_split && !rw) {
+            mtl::Dispatch k1, k2;
+            k1.p = P(lqsa_, "qsa_topk_part", {}, "qsa_topk_part");
+            k1.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::V(a)};
+            k1.grid[0] = kTopkSplit;
+            k1.grid[1] = ntok;
+            k1.tg[0] = 1024;
+            push(ds, k1);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            k2.p = P(lqsa_, "qsa_topk_merge", {}, "qsa_topk_merge");
+            k2.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
+            k2.grid[0] = ntok;
+            k2.tg[0] = 1024;
+            push(ds, k2);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+        } else if (sel) {
             push(ds, k);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }

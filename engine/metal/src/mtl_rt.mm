@@ -477,8 +477,10 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         cpath = libcache_dir() + "/" + key + ".metallib";
         struct stat st {};
         if (::stat(cpath.c_str(), &st) == 0) {
+            const double l0 = now_s();
             id<MTLLibrary> cl = [impl_->dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:cpath.c_str()]] error:&err];
             if (cl) {
+                std::fprintf(stderr, "mtl: library cache: loaded %s (%s) in %.1f ms\n", key, files.empty() ? "?" : files.back().c_str(), (now_s() - l0) * 1e3);
                 std::lock_guard<std::mutex> lk(impl_->libs_mu);
                 impl_->libs.push_back(cl);
                 return (int)impl_->libs.size() - 1;

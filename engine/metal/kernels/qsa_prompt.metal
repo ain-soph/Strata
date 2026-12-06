@@ -411,7 +411,7 @@ static inline uint topk_radix_p(uint n, WK wk, uint need, threadgroup atomic_uin
                 const uint wi = wk(i, k);
                 if (wi && (k & pmask) == prefix) { w = wi; bin = (k >> shift) & 255u; }
             }
-            hist_add_agg(hist, bin, w, lane);
+            if (w) atomic_fetch_add_explicit(&hist[bin], w, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint cnt = 0, ex = 0;

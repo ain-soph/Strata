@@ -153,6 +153,10 @@ public:
         return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
     }
     static bool nan_guard_on();
+    /// STRATA_NAN_INJECT's count for a window checked outside a Verifier (the Metal GPU-driven rounds, one tick a round, on
+    /// the same process-wide count as note_nonfinite's): true when this window is one the list names.  Call only while
+    /// nan_guard_on(), as note_nonfinite counts.
+    static bool nan_inject_tick();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
     int max_t() const { return max_t_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per

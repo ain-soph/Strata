@@ -14,6 +14,16 @@
 //   chain_next       the next round's window tokens (out[a], draft 0, draft 1), its first cell and every per-size argument
 //
 // ctl layout (bytes; the constant-bound argument structs on 256-byte slots, window.cpp CS_*): see the CS_ / ST_ values.
+// The host never writes ctl while a round is in flight (gr_begin writes it with nothing in flight); its per-round inputs
+// go to `lim` (GrLim, one 256-byte slot per round & 3, written before that round's buffer is committed and only read
+// here) and the request's end tokens to `eos` (written at the chain's start).  The host reads the ring only after the
+// round's publish event (encodeSignalEvent after chain_accept and after each chain_mark), the Metal synchronization point
+// for shared memory written by commands before it; the tags stay as a check.
+//
+// Token ids that index a table (the embedding rows the next steps read) are clamped to [0, n_vocab): an all-NaN logits
+// row leaves argmax at 0x7fffffff (sample.metal), and a draft from such a row is the same.  A clamped draft is only a
+// draft (the verify window judges it); the clamped output of a non-finite window is never emitted (#879: the host ends the
+// request on the published mask, as the host path does).  The ring carries the raw outputs, as the host path sees them.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -28,12 +38,20 @@ constant uint CS_MA = 1792;    // draft 0 (cell p + a), CS_MA + 256: its merge
 constant uint CS_MS = 2304;    // draft 1 (cell p + a + 1), CS_MS + 256: its merge
 constant uint CS_GDN = 2816;   // the fold's GdnArgs
 constant uint CS_ST = 3072;    // the state words below (uint index from CS_ST)
-constant uint ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_BOUND = 10, ST_PRODUCED = 11,
-              ST_MAXNEW = 12, ST_HOLDN = 13, ST_HOLDID = 14, ST_NEOS = 15, ST_EOS = 16, ST_MAXC = 32, ST_EPS = 33,
-              ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38;
-constant uint RING_WORDS = 16;   // per round slot (round & 3): 0 a, 1..3 outputs, 4/5 draft 0 token/prob, 6/7 draft 1, 8 next p
+constant uint ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_MAXC = 32, ST_EPS = 33,
+              ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39;
+constant uint RING_WORDS = 16;   // per round slot (round & 3): 0 a, 1..3 outputs, 4/5 draft 0 token/prob, 6/7 draft 1, 8 next p,
+                                 // 9 the non-finite row mask of the verify window's logits
+// the host's per-round inputs (window.cpp GrLim; 256 bytes a slot, slot = round & 3).  rem_free / rem_hold: the host's
+// max_new - produced and min(max_new, hold_n) - produced, clamped to +-2^30 (only compared with counts <= 3);
+// hold_id: the hold token when it fits 31 bits, else 0xffffffff (no output can equal it, as no int64 compare would)
+struct GrLim { uint bound, hold; int rem_free, rem_hold; uint hold_id, n_eos; int nan_row; uint nan_all; };
 
 static inline device uint* stw(device uchar* ctl) { return (device uint*) (ctl + CS_ST); }
+constant uint LIM_SLOT = 256;    // glim_'s slot stride (bytes): a slot per round & 3
+static inline device const GrLim& lim_of(device const GrLim* lims, uint round) {
+    return *(device const GrLim*) ((device const uchar*) lims + (round & 3u) * LIM_SLOT);
+}
 static inline void put_qa(device uchar* ctl, uint off, uint pos, uint n) {
     device uint* st = stw(ctl);
     device QsaArgs* q = (device QsaArgs*) (ctl + off);
@@ -46,46 +64,47 @@ static inline void put_qa(device uchar* ctl, uint off, uint pos, uint n) {
 static inline void ring_put(device ulong* ring, uint round, uint k, uint v) {
     ring[(round & 3u) * RING_WORDS + k] = (ulong(round + 1u) << 32) | ulong(v);
 }
-static inline bool is_eos(device const uint* st, int y) {
-    const uint n = min(st[ST_NEOS], 16u);
-    for (uint k = 0; k < n; ++k)
-        if (int(st[ST_EOS + k]) == y) return true;
-    return false;
-}
+// a token id that indexes a table: [0, n_vocab) or 0
+static inline uint tok_ok(device const uint* st, int y) { return (y >= 0 && uint(y) < st[ST_NV]) ? uint(y) : 0u; }
 
 struct AccArgs { uint T; };
 
-// one threadgroup of 32; thread 0
+// one threadgroup of 32; thread 0.  nf: the window's rows' non-finite flags (argmax_final#nf)
 kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* tokout [[buffer(1)]], device ulong* ring [[buffer(2)]],
-                         constant AccArgs& aa [[buffer(3)]], ushort tid [[thread_index_in_threadgroup]]) {
+                         constant AccArgs& aa [[buffer(3)]], device const GrLim* lims [[buffer(4)]], device const uint* eos [[buffer(5)]],
+                         device const uint* nf [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
     device uint* st = stw(ctl);
     const uint T = aa.T;
+    const uint p = st[ST_P], round = st[ST_ROUND];
+    device const GrLim& L = lim_of(lims, round);
     int out[3] = {0, 0, 0};
-    for (uint t = 0; t < T && t < 3u; ++t) out[t] = tokout[t];
+    uint mask = 0;
+    for (uint t = 0; t < T && t < 3u; ++t) {
+        out[t] = tokout[t];
+        if (nf[t] != 0u) mask |= 1u << t;
+    }
     uint a = 0;
-    while (a + 1 < T && int(st[ST_W + a + 1]) == out[a]) ++a;
-    if (st[ST_BOUND] != 0u) {
+    while (a + 1 < T && st[ST_W + a + 1] == uint(out[a])) ++a;
+    if (L.bound != 0u) {
         // serve_hold_remaining(a + 1, produced, max_new, hold_n, hold_id, out), then serve_stop_bound
-        const int produced = int(st[ST_PRODUCED]), max_new = int(st[ST_MAXNEW]), hold_n = int(st[ST_HOLDN]),
-                  hold_id = int(st[ST_HOLDID]), acc = int(a) + 1;
-        int remaining = max_new - produced;
-        if (hold_n > 0 && hold_id >= 0) {
-            const int cap = min(max_new, hold_n) - produced;
-            remaining = cap;
-            for (int i = 0; i < acc && i < cap; ++i)
-                if (out[i] == hold_id) { remaining = max_new - produced; break; }
+        const int acc = int(a) + 1;
+        int remaining = L.rem_free;
+        if (L.hold != 0u) {
+            remaining = L.rem_hold;
+            for (int i = 0; i < acc && i < L.rem_hold; ++i)
+                if (uint(out[i]) == L.hold_id) { remaining = L.rem_free; break; }
         }
         const int count = min(acc, max(0, remaining));
         int n = count;
-        for (int i = 0; i < count; ++i)
-            if (is_eos(st, out[i])) { n = i + 1; break; }
+        for (int i = 0; i < count && n == count; ++i)
+            for (uint k = 0; k < L.n_eos; ++k)
+                if (uint(out[i]) == eos[k]) { n = i + 1; break; }
         a = uint(max(n, 1) - 1);
     }
-    const uint p = st[ST_P], round = st[ST_ROUND];
     st[ST_A] = a;
-    for (uint t = 0; t < 3u; ++t) st[ST_OUT + t] = uint(out[t]);
-    st[ST_TOKA] = uint(out[a]);
+    for (uint t = 0; t < 3u; ++t) st[ST_OUT + t] = tok_ok(st, out[t]);
+    st[ST_TOKA] = tok_ok(st, out[a]);
     const uint maxt = st[ST_MAXT];
     put_qa(ctl, CS_MA, p + a, 1u);
     put_qa(ctl, CS_MA + 256u, p + a, maxt);
@@ -99,6 +118,7 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
     g->eps = as_type<float>(st[ST_EPS]);
     g->plane = 0u;
     for (uint t = 0; t < 3u; ++t) ring_put(ring, round, 1u + t, uint(out[t]));
+    ring_put(ring, round, 9u, mask);
     ring_put(ring, round, 0u, a);
 }
 
@@ -153,7 +173,7 @@ kernel void chain_mark(device uchar* ctl [[buffer(0)]], device const int* dout [
     if (tid != 0) return;
     device const uint* st = stw(ctl);
     const uint round = st[ST_ROUND];
-    ring_put(ring, round, 4u + 2u * ma.j, uint(dout[ma.j]));
+    ring_put(ring, round, 4u + 2u * ma.j, tok_ok(st, dout[ma.j]));
     ring_put(ring, round, 5u + 2u * ma.j, as_type<uint>(dprob[ma.j]));
 }
 
@@ -164,8 +184,8 @@ kernel void chain_next(device uchar* ctl [[buffer(0)]], device const int* dout [
     device uint* st = stw(ctl);
     const uint p = st[ST_P] + st[ST_A] + 1u, round = st[ST_ROUND];
     st[ST_W + 0] = st[ST_TOKA];
-    st[ST_W + 1] = uint(dout[0]);
-    st[ST_W + 2] = uint(dout[1]);
+    st[ST_W + 1] = tok_ok(st, dout[0]);
+    st[ST_W + 2] = tok_ok(st, dout[1]);
     for (uint T = 1; T <= 3u; ++T) {
         put_qa(ctl, CS_QA + 256u * (T - 1u), p, T);
         device uint* g = (device uint*) (ctl + CS_GRID + 16u * (T - 1u));
@@ -180,4 +200,38 @@ kernel void chain_next(device uchar* ctl [[buffer(0)]], device const int* dout [
     st[ST_NEXTP] = p;
     st[ST_ROUND] = round + 1u;
     ring_put(ring, round, 8u, p);
+}
+
+struct IotaArgs { uint bud, rows; };
+// grid (ceil(bud / 256), rows) x 256: the identity cell lists (Window::run's host loop after a window that selected), written
+// on the GPU at the start of the first round within the budget after one that selected: the host never writes qids_ while a
+// round is in flight
+kernel void chain_iota(device int* ids [[buffer(0)]], constant IotaArgs& ia [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]],
+                       ushort tid [[thread_index_in_threadgroup]]) {
+    const uint i = tg.x * 256u + uint(tid);
+    if (i < ia.bud) ids[tg.y * ia.bud + i] = int(i);
+}
+
+struct NvArgs { uint n; };
+// STRATA_METAL_NAN_AT (test hook, window.cpp): a NaN into one logits row before the argmax - the first value of the row, or the
+// whole row (an all-NaN row: argmax 0x7fffffff).  chain_nan: the row from the round's GrLim slot; nan_rows: from cfg (the host path)
+kernel void chain_nan(device uchar* ctl [[buffer(0)]], device const GrLim* lims [[buffer(1)]], device float* lm [[buffer(2)]],
+                      constant NvArgs& na [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    device const uint* st = stw(ctl);
+    device const GrLim& L = lim_of(lims, st[ST_ROUND]);
+    if (L.nan_row < 0 || gid >= na.n || (L.nan_all == 0u && gid != 0u)) return;
+    lm[(ulong) L.nan_row * na.n + gid] = as_type<float>(0x7fc00000u);
+}
+kernel void nan_rows(device const int* cfg [[buffer(0)]], device float* lm [[buffer(1)]], constant NvArgs& na [[buffer(2)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (cfg[0] < 0 || gid >= na.n || (cfg[1] == 0 && gid != 0u)) return;
+    lm[(ulong) cfg[0] * na.n + gid] = as_type<float>(0x7fc00000u);
+}
+
+// STRATA_METAL_LOGPOS: a one-row round's logits row to the host's slot (round & 3), read after the round's buffer completed
+kernel void chain_lpcopy(device uchar* ctl [[buffer(0)]], device const float* lm [[buffer(1)]], device float* dst [[buffer(2)]],
+                         constant NvArgs& na [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= na.n) return;
+    device const uint* st = stw(ctl);
+    dst[(ulong) (st[ST_ROUND] & 3u) * na.n + gid] = lm[gid];
 }

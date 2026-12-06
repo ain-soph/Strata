@@ -184,9 +184,10 @@ int main(int argc, char** argv) {
             prefix = std::memcmp(y.ptr, y2.ptr, 4 * HV * S * nt) == 0;
         }
         // partial commit (commit = 0x100 | k): the state and history after the first k tokens, bitwise those of a
-        // k-token commit; y bitwise the verify window's
+        // k-token commit; y bitwise the verify window's.  k = nt too: the GPU-driven rounds fold a window that kept every row
+        // (and a one-row window at the round's end, STRATA_METAL_CHAIN_T1FOLD) with 0x100 | nt, not with commit = 1
         bool partial = true;
-        for (int k = 1; k < nt; ++k) {
+        for (int k = 1; k <= nt; ++k) {
             mtl::Pipeline pk = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, k));
             mtl::Pipeline pn = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt));
             std::memcpy(state.ptr, st0.ptr, 4 * st_elems);

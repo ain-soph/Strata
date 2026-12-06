@@ -6580,6 +6580,15 @@ const std::vector<long long>& nan_inject_list() {
 std::atomic<long long> g_nf_windows{0};
 }  // namespace
 
+bool Verifier::nan_inject_tick() {
+    const std::vector<long long>& inject = nan_inject_list();
+    if (inject.empty()) return false;
+    const long long k = g_nf_windows.fetch_add(1) + 1;
+    if (std::find(inject.begin(), inject.end(), k) == inject.end()) return false;
+    std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", k);
+    return true;
+}
+
 void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_row_ = -1;
     nf_pos_ = -1;

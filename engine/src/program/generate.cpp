@@ -235,8 +235,11 @@ bool window_batch_draft_add(int slot, int row0, const int32_t* tokens, int64_t p
 bool window_batch_drafts_run(int32_t* drafts, float* probs, int* n_drafts, float min_p, std::string& err);
 // GPU-driven decode rounds (qwen4-fused step 1; STRATA_METAL_CHAIN=1, off by default): window.cpp Window::gr_*
 bool chain_able(std::string& why);
+// sp: the head's sampling (Verifier::chain_sampling; null = the argmax); pen_tail[0..n_tail): the penalty window's tokens before W[0]
+// (consumed[pen_gen0 ..]), pen_h its rows' length (0 = none)
 bool chain_begin(const int32_t* W, int T, int64_t p, bool bound, int64_t produced, int64_t max_new, int64_t hold_n, int64_t hold_id,
-                 const int64_t* eos, int n_eos, std::string& err);
+                 const int64_t* eos, int n_eos, const strata::kernels::SamplerParams* sp, const int32_t* pen_tail, int64_t n_tail, int pen_h,
+                 std::string& err);
 bool chain_accept(int* a, int32_t* out3, uint32_t* nf, std::string& err);
 bool chain_next(float min_p, int cap, int* T_next, int32_t* d2, float* p2, std::string& err);
 bool chain_submit(int T, bool bound, int64_t produced, int64_t max_new, int64_t hold_n, int64_t hold_id, std::string& err);
@@ -23684,7 +23687,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)
             // STRATA_METAL_CHAIN=1 (qwen4-fused step 1, off by default): this request's decode rounds GPU-driven (window.cpp
-            // Window::gr_*; the CLI loop's comment).  A greedy MTP request with none of the per-round host features below; it starts
+            // Window::gr_*; the CLI loop's comment).  An MTP request with none of the per-round host features below - greedy, or (P2)
+            // sampled, penalised or biased: the rounds sample as Verifier::run does (its SampArgs, Philox(seed, the row's position), the
+            // penalty rows of consumed[pen_gen0 ..] and the window, which the GPU keeps as the rounds commit); it starts
             // after the first window, and the rows each round commits, prints and bounds (serve_stop_bound / the hold, with the
             // request's 64-bit ids and counts) are this loop's.  #879: the GPU marks a round whose logits are not all finite (and
             // STRATA_NAN_INJECT counts its rounds as windows): none of its tokens is emitted and the request ends nonfinite, as below.
@@ -23699,7 +23704,7 @@ int main(int argc, char** argv) {
                 std::string& why = chain_why;
                 if (!use_mtp || req_df2) why = "no MTP drafter";
                 else if (gated_proposal) why = "probabilistic drafts";
-                else if (!req_sp.greedy || hist_n > 0 || !req_bias.empty()) why = "a sampled or penalised head";
+                else if (mtp.coupled()) why = "coupled sampled drafts";
                 else if (req_logprobs >= 0) why = "logprobs";
                 else if (fol != nullptr || df2_trace != nullptr || o.lookup_chain > 0 || spec_cost) why = "a diagnostic switch";
                 else if (S_mtp != 3 || o.batch != 0 || pipe || kvg.on) why = "not one plain sequence with --spec 3";
@@ -23726,7 +23731,8 @@ int main(int argc, char** argv) {
                     };
                     if (!strata::metal_engine::chain_begin(W, T, p, stop_bound || hold_on, (int64_t) produced_n, (int64_t) max_new,
                                                            hold_on ? (int64_t) req_hold_n : -1, (int64_t) req_hold_id, o.eos_ids.data(),
-                                                           (int) o.eos_ids.size(), err)) {
+                                                           (int) o.eos_ids.size(), ver.chain_sampling(), consumed.data() + pen_gen0,
+                                                           (int64_t) (consumed.size() - pen_gen0), hist_n, err)) {
                         chain_err(err);
                         return 1;
                     }
@@ -26207,7 +26213,7 @@ int main(int argc, char** argv) {
             std::string& why = chain_why;
             if (!use_mtp || spec_uses_df2) why = "no MTP drafter";
             else if (gated_proposal) why = "probabilistic drafts";
-            else if (!(sp.greedy || sp.temperature <= 0.0f)) why = "a sampled head";
+            else if (use_mtp && mtp.coupled()) why = "coupled sampled drafts";
             else if (!follow.empty() || hashes != nullptr || !t_cycle.empty() || o.spec_corrupt > 0 || o.lookup_chain > 0 || spec_cost)
                 why = "a diagnostic switch";
             else if (S_mtp != 3 || o.spec != 3) why = "--spec 3 only";
@@ -26231,7 +26237,8 @@ int main(int argc, char** argv) {
                     strata::metal_engine::chain_end(drafts.data(), dprob.data(), (float) o.spec_min_p, e2);
                     std::fprintf(stderr, "strata generate: %s\n", e.c_str());
                 };
-                if (!strata::metal_engine::chain_begin(W, T, p, false, 0, 0, -1, -1, o.eos_ids.data(), (int) o.eos_ids.size(), err)) {
+                if (!strata::metal_engine::chain_begin(W, T, p, false, 0, 0, -1, -1, o.eos_ids.data(), (int) o.eos_ids.size(), ver.chain_sampling(),
+                                                       nullptr, 0, 0, err)) {   // (the CLI's sampling has no penalties)
                     chain_err(err);
                     return 1;
                 }

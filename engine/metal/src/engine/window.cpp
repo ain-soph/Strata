@@ -50,6 +50,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <cstring>
 #include <cctype>
 #include <cerrno>
+#include <climits>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -533,7 +535,9 @@ private:
     void ple_cpu(int T);
     // how a window is encoded: Window::run's way (the default), or a GPU-driven round's (the PLE projections after layer 0, behind
     // a wait the caller puts at the index pushed to `waits`); everything else is the same encoding
-    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; };
+    // samp (a GPU-driven round's head, gr_hm_): 0 the argmax, 1 the sampler, 2 the sampler with penalties (the history rows), 3 the
+    // sampler with penalties from the count table
+    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; int samp = 0; };
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m);
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) { encode_window(ds, Tn, pos0, head, EncMode()); }
     void embed_all_rows(int ty);
@@ -584,6 +588,21 @@ private:
     mtl::Buffer sbias_, shist_, scv_, sci_;
     size_t shist_cap_ = 0, sbias_cap_ = 0;
     uint64_t samp_windows_ = 0;
+    // sample.metal's two dispatches (samp_part + samp_pick) over lm_ rows [row0, row0 + n), the tokens to tokout_[row0 ..]: sample_run's
+    // encoding and a GPU-driven round's, one function.  `args` is the SampArgs (inline, or a buffer the round's pen_rows writes the
+    // counter into); bias / hist the buffers samp_part reads; nf: the #879 row flags (SAMP_NF: per part into nfp, ORed per row into
+    // nfp at nf_out); cnt: the penalty counts from the count table cntt and the rows' differences `delta` (SAMP_CNT)
+    struct SampEnc {
+        mtl::Arg args;
+        const mtl::Buffer* bias = nullptr;
+        const mtl::Buffer* hist = nullptr;
+        const mtl::Buffer* nfp = nullptr;
+        size_t nf_out = 0;
+        const mtl::Buffer* cntt = nullptr;
+        const mtl::Buffer* delta = nullptr;
+    };
+    void samp_scratch();
+    void encode_sampler(std::vector<mtl::Dispatch>& ds, int row0, int n, const SampEnc& se);
     std::map<std::string, mtl::Pipeline> pcache_;
     bool nb_ = false;
     // ---- the looped recurrent core (loop.inc, --loop-adapter)
@@ -995,10 +1014,15 @@ private:
 public:
     // the request's bound (serve_stop_bound / serve_hold_remaining) in the host's 64-bit terms
     struct GrLimits { bool bound = false; int64_t produced = 0, max_new = 0, hold_n = -1, hold_id = -1; };
+    // a sampled, penalised or biased head (P2): the request's sampling as Verifier::run hands it to the host windows (sp.logit_bias:
+    // the verifier's device array; sp.counter is the round's position, written on the GPU), and the penalty tail - what the session
+    // consumed since the request's penalty window began (generate.cpp consumed[pen_gen0 ..], before W[0]) - with h its rows' length
+    // (min(penalty_last_n, 4096); 0 = no penalties)
+    struct GrSamp { const strata::kernels::SamplerParams* sp = nullptr; const int32_t* tail = nullptr; int64_t n_tail = 0; int h = 0; };
     struct GrAcc { int a = 0, T = 0; int64_t p = 0; int32_t W[3] = {}, out[3] = {}; uint32_t nf = 0; };
     struct GrNext { int T = 1; int32_t d[2] = {}; float pr[2] = {}; bool have1 = false; };
     bool gr_able(std::string& why);
-    bool gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err);
+    bool gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, const GrSamp& gs, std::string& err);
     bool gr_accept(GrAcc& acc, std::string& err);
     bool gr_next(float min_p, int cap, GrNext& nx, std::string& err);
     bool gr_submit(int Tn, const GrLimits& lim, std::string& err);
@@ -1013,6 +1037,13 @@ private:
     std::string gr_err_;
     int gr_neos_ = 0;               // the end tokens in geos_
     mtl::Buffer gctl_, gring_, gchR_, glim_, geos_, gnf_, glp_;
+    // the sampled head (P2): gsa_ the sampler block (SampArgs, the penalty tail's length and PenArgs; msl/chain.metal SA_*), gsb_ the
+    // request's logit bias, gpr_ the penalty tail's ring, ghs_ the rows' penalty histories (or their count-table differences), gcnt_
+    // the count table (u16 a token); gr_hm_ the head mode of the chain's rounds (EncMode::samp)
+    mtl::Buffer gsa_, gsb_, gpr_, ghs_, gcnt_;
+    int gr_hm_ = 0;
+    int gr_pencnt_min_ = 64;   // a penalised head takes the count table when its rows are at least this long (D3: at h = 64 the scan costs 0.34-0.64 % of a round's GPU time more; samp_pen_bench 12-06)
+    bool gr_samp_begin(const GrSamp& gs, std::string& err);
     struct GrVar { std::vector<mtl::Dispatch> ds; std::vector<size_t> waits; std::vector<std::pair<size_t, int>> sigs; };
     // three publish events a round (after chain_accept, draft 0, draft 1): the outputs come ~1 ms before the drafts, so the next
     // window's first PLE rows are read meanwhile, and a STOP that answers the round's tokens still lands before the next round is
@@ -2390,7 +2421,28 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
         d.tg[0] = 256;
         push(ds, d);
     }
-    if (head) {
+    if (head && m.chain_head && m.samp > 0) {
+        // a sampled round (P2): the host path's sample_run after its window's argmax, here in place of it - the same two dispatches
+        // (encode_sampler), the request's SampArgs / bias / penalty rows from the chain's buffers (the counter and the rows written by
+        // this round's pen_rows), and each row's #879 fact on the raw logits (SAMP_NF) in gnf_ for chain_accept
+        if (gr_logpos_ && Tn == 1) {   // STRATA_METAL_LOGPOS: row 0 to the round's host slot (beside the sampler)
+            mtl::Dispatch d;
+            d.p = P(lgr_, "chain_lpcopy", {}, "chain_lpcopy");
+            d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(lm_), mtl::Arg::B(glp_), mtl::Arg::V((uint32_t) n_vocab_)};
+            d.grid[0] = (uint32_t) ((n_vocab_ + 255) / 256);
+            d.tg[0] = 256;
+            push(ds, d);
+            nb_ = true;
+        }
+        SampEnc se;
+        se.args = mtl::Arg::B(gsa_);
+        se.bias = &gsb_;
+        se.hist = &ghs_;
+        se.nfp = &gnf_;
+        se.nf_out = NF_OUT;
+        if (m.samp == 3) { se.cntt = &gcnt_; se.delta = &ghs_; }
+        encode_sampler(ds, 0, Tn, se);
+    } else if (head) {
         // a round's argmax also leaves each row's #879 fact (sample.metal ARG_NF: the host's bit test) in gnf_ for chain_accept
         ArgArgs a{(uint32_t) n_vocab_, 120};
         mtl::Dispatch d1, d2;
@@ -4461,6 +4513,45 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
     return true;
 }
 
+namespace {
+constexpr uint32_t SAMP_PARTS = 64;   // sample.metal: the vocabulary in 64 parts of <= 4096, k <= 64 candidates a part
+// sample.metal SampArgs for a request's sampling: sample_run's and a sampled round's (gr_begin), one rule.  bias: a logit bias is
+// added; hl: the rows' penalty history length (0: no penalties)
+struct SampArgsDev {
+    uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
+    float top_p, min_p, inv_t, rep, freq, pres;
+    uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
+};
+SampArgsDev samp_args_of(const strata::kernels::SamplerParams& sp, int64_t V, bool bias, int hl) {
+    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+    uint32_t flags = greedy ? 2u : 0u;
+    if (bias) flags |= 1u;
+    uint32_t pen_n = 0;
+    if (hl > 0 && sp.penalty_last_n > 0) {
+        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+        flags |= 4u;
+    }
+    SampArgsDev a{};
+    a.n_vocab = (uint32_t) V;
+    a.parts = SAMP_PARTS;
+    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
+    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
+    a.pen_n = pen_n;
+    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
+    a.flags = flags;
+    a.top_p = sp.top_p;
+    a.min_p = sp.min_p;
+    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
+    a.rep = sp.penalty_repeat;
+    a.freq = sp.penalty_freq;
+    a.pres = sp.penalty_present;
+    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
+    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+    return a;
+}
+static_assert(sizeof(SampArgsDev) == 68 && offsetof(SampArgsDev, ctr_lo) == 60, "msl/chain.metal SA_CTR");
+}  // namespace
+
 // ================================================================================================ GPU-driven rounds
 // (qwen4-fused step 1; STRATA_METAL_CHAIN=1 in generate.cpp's decode loops, off by default.)  See the class's comment and
 // msl/chain.metal.  The host's part of a round r, in the order it happens:
@@ -4478,6 +4569,11 @@ enum : int { ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9
              ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39 };
 constexpr int RING_WORDS = 16;
 constexpr size_t LIM_SLOT = 256;                       // glim_: one GrLimDev a round, slot round & 3
+// the sampled head's block gsa_ (msl/chain.metal SA_*): SampArgs at 0 (its counter at SA_CTR), the penalty tail's length at SA_NT,
+// PenArgs at SA_PEN; the tail ring's size (> 4096 + MAXT, a power of two) and the longest penalty row
+constexpr size_t SA_CTR = 60, SA_NT = 128, SA_PEN = 144, SA_BYTES = 256;
+constexpr int PEN_RING = 8192, PEN_H = 4096, PEN_DL = 8;
+struct PenArgsDev { uint32_t T, h, mask, cnt; };
 // msl/chain.metal GrLim
 struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; uint32_t gen; };
 struct GrEmbArgs { uint32_t n, row_bytes, j; };
@@ -4569,7 +4665,7 @@ void Window::gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp) {
 // one round's dispatch list for window size Tn, history parity hp and the QSA selection on/off (cached: only buffers and
 // gctl_ / glim_ offsets in it, no position; the publish signals and the PLE wait are marks at fixed indices)
 Window::GrVar& Window::gr_var(int Tn, int hp, bool sel, bool split) {
-    const int key = (((Tn * 2 + hp) * 2 + (sel ? 1 : 0)) * 2 + (mrope_on() ? 1 : 0)) * 2 + (split && sel ? 1 : 0);
+    const int key = ((((Tn * 2 + hp) * 2 + (sel ? 1 : 0)) * 2 + (mrope_on() ? 1 : 0)) * 2 + (split && sel ? 1 : 0)) * 4 + gr_hm_;
     auto it = gvar_.find(key);
     if (it != gvar_.end()) return it->second;
     GrVar& v = gvar_[key];
@@ -4597,6 +4693,18 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel, bool split) {
         d.tg[0] = 256;
         push(ds, d);
     };
+    // ---- a sampled head (P2): the round's Philox counter (its first cell) and its rows' penalty histories (penalty_rows) or their
+    // count-table differences, from the tail ring and the window's tokens; beside the embeddings
+    if (gr_hm_ > 0) {
+        mtl::Dispatch d;
+        d.p = P(lgr_, "pen_rows", {}, "pen_rows");
+        d.args = {mtl::Arg::B(gctl_), mtl::Arg::B(gsa_), mtl::Arg::B(gpr_), mtl::Arg::B(ghs_), mtl::Arg::B(gsa_, SA_PEN)};
+        d.grid[0] = gr_hm_ == 2 ? (uint32_t) ((PEN_H + 255) / 256) : 1u;   // (the rows' length h is the request's: threads past it return)
+        d.grid[1] = gr_hm_ == 1 ? 1u : (uint32_t) Tn;
+        d.tg[0] = 256;
+        push(ds, d);
+        nb_ = true;
+    }
     // ---- the window's token rows, broadcast to the streams (Window::run's host dequant; mtp_embed is that bit for bit, checked at load)
     for (int t = 0; t < Tn; ++t)
         for (int c = 0; c < HC; ++c) {
@@ -4610,6 +4718,7 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel, bool split) {
     em.ple_late = true;
     em.waits = &v.waits;
     em.chain_head = true;
+    em.samp = gr_hm_;
     encode_window(ds, Tn, pos0, true, em);
     rec_ = nullptr;
     f16_enc_ = false;
@@ -4645,6 +4754,10 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel, bool split) {
                          mtl::Arg::B(glim_), mtl::Arg::B(geos_), mtl::Arg::B(gnf_, NF_OUT)}, 1, 1, 32);
     v.sigs.push_back({ds.size(), 1});   // publish 1: the accepted count, the outputs, the mask
     one("chain_ids", {mtl::Arg::B(gctl_), mtl::Arg::B(mqids_), mtl::Arg::V(U2{(uint32_t) G_BUD, (uint32_t) (G_BUD - 1)})}, (G_BUD + 255) / 256, 2, 256);   // (mtp_encode's span)
+    if (gr_hm_ >= 2) {   // the accepted rows' tokens join the penalty tail (and the count table), as consumed.push_back does on the host
+        nb_ = true;
+        one("pen_ring_update", {mtl::Arg::B(gctl_), mtl::Arg::B(gsa_), mtl::Arg::B(gpr_), mtl::Arg::B(gcnt_), mtl::Arg::B(gsa_, SA_PEN)}, 1, 1, 32);
+    }
     if (qsa_undo_ && Tn > 1)
         for (int qi = 0; qi < (int) tail_.size(); ++qi) {
             nb_ = true;
@@ -4862,6 +4975,15 @@ void Window::gr_init() {
     gnf_ = cx_->alloc(NF_OUT + 4 * MAXT);
     gr_logpos_ = std::getenv("STRATA_METAL_LOGPOS") != nullptr;
     if (gr_logpos_) glp_ = cx_->alloc(4 * 4 * (size_t) n_vocab_);
+    // the sampled head (P2): ~2.5 MB, allocated with the rest (the round lists bind them)
+    samp_scratch();
+    gsa_ = cx_->alloc(SA_BYTES);
+    gsb_ = cx_->alloc(4 * (size_t) n_vocab_);
+    gpr_ = cx_->alloc(4 * (size_t) PEN_RING);
+    ghs_ = cx_->alloc(4 * (size_t) MAXT * PEN_H);
+    gcnt_ = cx_->alloc(2 * (size_t) n_vocab_);
+    if (const char* v = std::getenv("STRATA_METAL_CHAIN_PENCNT"))   // the count table from this many penalty rows (0 = never, 1 = always)
+        gr_pencnt_min_ = std::atoi(v) <= 0 ? INT_MAX : std::atoi(v);
     const char* e = std::getenv("STRATA_METAL_CHAIN_T1FOLD");
     gr_t1fold_ = !(e && std::string(e) == "0");
     if (const char* v = std::getenv("STRATA_METAL_CHAIN_PUB_S"); v && std::atof(v) > 0) gr_pub_s_ = std::atof(v);
@@ -4898,18 +5020,59 @@ void Window::gr_prewarm() {
     if (!gr_able(why)) return;
     const double t0 = now_ms();
     gr_init();
-    for (int Tn = 1; Tn <= 3; ++Tn)
-        for (int hp = 0; hp < 2; ++hp)
-            for (int sel = 0; sel < 2; ++sel) gr_var(Tn, hp, sel == 1, false);   // (split lists: built at the first round past the threshold)
-    std::fprintf(stderr, "strata metal: GPU-driven rounds: 12 round lists built in %.0f ms\n", now_ms() - t0);
+    // the heads the live requests take: the argmax (greedy), the sampler (the thinking card), the sampler with penalties (the
+    // instruct card's presence penalty); the count table's lists are built at its first round
+    int n = 0;
+    for (const int hm : {0, 1, gr_pencnt_min_ <= 64 ? 3 : 2}) {   // (the instruct card's penalty rows: 64)
+        gr_hm_ = hm;
+        for (int Tn = 1; Tn <= 3; ++Tn)
+            for (int hp = 0; hp < 2; ++hp)
+                for (int sel = 0; sel < 2; ++sel, ++n) gr_var(Tn, hp, sel == 1, false);   // (split lists: built at the first round past the threshold)
+    }
+    gr_hm_ = 0;
+    std::fprintf(stderr, "strata metal: GPU-driven rounds: %d round lists built in %.0f ms\n", n, now_ms() - t0);
 }
 
-bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err) {
+// a sampled head's request constants into the chain's buffers (nothing of the chain is in flight): SampArgs as sample_run builds
+// them (its counter: pen_rows, a round), the logit bias, and the penalty tail - its last PEN_RING tokens into the ring, its length,
+// the count table of its last h tokens (when the head takes it) - and PenArgs.  gr_hm_ = the head mode of the chain's rounds.
+bool Window::gr_samp_begin(const GrSamp& gs, std::string& err) {
+    gr_hm_ = 0;
+    if (gs.sp == nullptr) return true;
+    const strata::kernels::SamplerParams& sp = *gs.sp;
+    const int64_t V = n_vocab_;
+    if (V > (int64_t) SAMP_PARTS * 4096) { err = "metal chain: the vocabulary is wider than 64 parts of 4096"; return false; }
+    if (gs.h < 0 || gs.h > PEN_H || gs.n_tail < 0 || (gs.n_tail > 0 && gs.tail == nullptr) || gs.n_tail + 4096 > (int64_t) UINT32_MAX) {
+        err = "metal chain: the penalty history is out of range"; return false;
+    }
+    const int h = sp.penalty_last_n > 0 ? gs.h : 0;   // (the host's flag: a history and penalty_last_n > 0)
+    gr_hm_ = h == 0 ? 1 : h >= gr_pencnt_min_ ? 3 : 2;
+    const SampArgsDev a = samp_args_of(sp, V, sp.logit_bias != nullptr, h);
+    std::memcpy(gsa_.ptr, &a, sizeof a);
+    if (sp.logit_bias != nullptr) std::memcpy(gsb_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);
+    const uint32_t n = (uint32_t) gs.n_tail;
+    std::memcpy(gsa_.as<uint8_t>() + SA_NT, &n, 4);
+    const PenArgsDev pa{0u, (uint32_t) h, (uint32_t) PEN_RING - 1u, gr_hm_ == 3 ? 1u : 0u};
+    std::memcpy(gsa_.as<uint8_t>() + SA_PEN, &pa, sizeof pa);
+    if (h > 0) {
+        int32_t* ring = gpr_.as<int32_t>();
+        for (int64_t q = std::max<int64_t>(0, gs.n_tail - PEN_RING); q < gs.n_tail; ++q) ring[q & (PEN_RING - 1)] = gs.tail[q];
+        if (gr_hm_ == 3) {
+            uint16_t* c = gcnt_.as<uint16_t>();
+            std::memset(c, 0, 2 * (size_t) V);
+            for (int64_t q = std::max<int64_t>(0, gs.n_tail - h); q < gs.n_tail; ++q)
+                if (gs.tail[q] >= 0 && gs.tail[q] < V) ++c[gs.tail[q]];
+        }
+    }
+    return true;
+}
+
+bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, const GrSamp& gs, std::string& err) {
     if (gr_live_) { err = "metal chain: a chain is already running"; return false; }
     if (!gr_able(err)) return false;
-    if (samp_on_) { err = "metal chain: the head samples (the request is not greedy)"; return false; }
     if (Tn < 1 || Tn > 3 || p + Tn + 8 >= max_cells_) { err = "metal chain: window out of range"; return false; }
     gr_init();
+    if (!gr_samp_begin(gs, err)) return false;
     gr_failed_ = false;
     gr_err_.clear();
     if (active_ != 0) activate(0);
@@ -5675,18 +5838,42 @@ bool Window::sample_slot_row(int row, const strata::kernels::SamplerParams& sp, 
     return true;
 }
 
+void Window::samp_scratch() {
+    if (scv_.handle) return;
+    scv_ = cx_->alloc(4 * (size_t) MAXT * SAMP_PARTS * 64);
+    sci_ = cx_->alloc(4 * (size_t) MAXT * SAMP_PARTS * 64);
+}
+
+void Window::encode_sampler(std::vector<mtl::Dispatch>& ds, int row0, int n, const SampEnc& se) {
+    const int64_t V = n_vocab_;
+    const size_t cand_off = 4 * (size_t) row0 * SAMP_PARTS * 64;
+    const bool nf = se.nfp != nullptr, cnt = se.cntt != nullptr;
+    mtl::Constants c1;
+    if (nf) c1.b(41, true);
+    if (cnt) c1.b(42, true);
+    const std::string k1 = std::string("samp_part") + (nf ? "#nf" : "") + (cnt ? "#cnt" : "");
+    mtl::Dispatch d1, d2;
+    d1.p = P(lsmp_, "samp_part", c1, k1);
+    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(*se.bias), mtl::Arg::B(*se.hist), mtl::Arg::B(scv_, cand_off),
+               mtl::Arg::B(sci_, cand_off), se.args};
+    if (nf || cnt) d1.args.push_back(nf ? mtl::Arg::B(*se.nfp, 4 * (size_t) row0 * SAMP_PARTS) : mtl::Arg::B(scv_));   // (an unused slot: a buffer)
+    if (cnt) { d1.args.push_back(mtl::Arg::B(*se.cntt)); d1.args.push_back(mtl::Arg::B(*se.delta)); }
+    d1.grid[0] = SAMP_PARTS; d1.grid[1] = (uint32_t) n; d1.tg[0] = 256;
+    push(ds, d1);
+    d2.p = nf ? P(lsmp_, "samp_pick", mtl::Constants().b(41, true), "samp_pick#nf") : P(lsmp_, "samp_pick", {}, "samp_pick");
+    d2.args = {mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::B(tokout_, 4 * (size_t) row0), se.args};
+    if (nf) { d2.args.push_back(mtl::Arg::B(*se.nfp, 4 * (size_t) row0 * SAMP_PARTS)); d2.args.push_back(mtl::Arg::B(*se.nfp, se.nf_out + 4 * (size_t) row0)); }
+    d2.grid[0] = (uint32_t) n; d2.tg[0] = 256;
+    push(ds, d2);
+}
+
 // the chain over logits rows [row0, row0 + n) of lm_, written to tokout_[row0 ..]; row r's draw is Philox(seed, counter + r - row0)
 bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, std::string& err) {
     const int Tn = n;
     const int64_t V = n_vocab_;
-    constexpr uint32_t PARTS = 64;
+    constexpr uint32_t PARTS = SAMP_PARTS;
     if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
-    if (!scv_.handle) {
-        scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
-        sci_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
-    }
-    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-    uint32_t flags = greedy ? 2u : 0u;
+    samp_scratch();
     // the logit bias: a device array of n_vocab floats (unified memory: read as it is, copied into the sampler's own buffer)
     if (sp.logit_bias != nullptr) {
         if (sbias_cap_ < 4 * (size_t) V) {   // (an earlier request without a bias left the 16-byte stand-in)
@@ -5695,51 +5882,28 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
             sbias_cap_ = 4 * (size_t) V;
         }
         std::memcpy(sbias_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);   // (a cudaMalloc'd array: the runtime's CPU view)
-        flags |= 1u;
     } else if (!sbias_.handle) {
         sbias_ = cx_->alloc(16);
         sbias_cap_ = 16;
     }
-    uint32_t pen_n = 0;
-    if (hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0) {
-        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+    const bool pen = hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0;
+    if (pen) {
         const size_t need = 4 * (size_t) MAXT * (size_t) hl;
         if (shist_cap_ < need) { if (shist_.handle) cx_->free(shist_); shist_ = cx_->alloc(need); shist_cap_ = need; }
         std::memcpy(shist_.ptr, strata::gpu::host_view(hist_in), 4 * (size_t) Tn * (size_t) hl);
-        flags |= 4u;
     } else if (!shist_.handle) {
         shist_ = cx_->alloc(16); shist_cap_ = 16;
     }
-    struct SampArgs {
-        uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
-        float top_p, min_p, inv_t, rep, freq, pres;
-        uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
-    } a{};
-    a.n_vocab = (uint32_t) V;
-    a.parts = PARTS;
-    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
-    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
-    a.pen_n = pen_n;
-    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
-    a.flags = flags;
-    a.top_p = sp.top_p;
-    a.min_p = sp.min_p;
-    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
-    a.rep = sp.penalty_repeat;
-    a.freq = sp.penalty_freq;
-    a.pres = sp.penalty_present;
-    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
-    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
-    mtl::Dispatch d1, d2;
-    d1.p = P(lsmp_, "samp_part", {}, "samp_part");
-    const size_t cand_off = 4 * (size_t) row0 * PARTS * 64;
-    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(sbias_), mtl::Arg::B(shist_), mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::V(a)};
-    d1.grid[0] = PARTS; d1.grid[1] = (uint32_t) Tn; d1.tg[0] = 256;
-    d2.p = P(lsmp_, "samp_pick", {}, "samp_pick");
-    d2.args = {mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::B(tokout_, 4 * (size_t) row0), mtl::Arg::V(a)};
-    d2.grid[0] = (uint32_t) Tn; d2.tg[0] = 256;
+    const SampArgsDev a = samp_args_of(sp, V, sp.logit_bias != nullptr, pen ? hl : 0);
+    std::vector<mtl::Dispatch> ds;
+    SampEnc se;
+    se.args = mtl::Arg::V(a);
+    se.bias = &sbias_;
+    se.hist = &shist_;
+    nb_ = false;
+    encode_sampler(ds, row0, Tn, se);
     const double t0 = now_ms();
-    cx_->run_graph({d1, d2});
+    cx_->run_graph(ds);
     ++samp_windows_;
     static const bool st = std::getenv("STRATA_METAL_SAMPLE_STATS") != nullptr;
     if (st && samp_windows_ % 200 == 0)
@@ -6018,9 +6182,15 @@ static Window::GrLimits chain_lim(bool bound, int64_t produced, int64_t max_new,
     return l;
 }
 bool chain_begin(const int32_t* W, int T, int64_t p, bool bound, int64_t produced, int64_t max_new, int64_t hold_n, int64_t hold_id,
-                 const int64_t* eos, int n_eos, std::string& err) {
+                 const int64_t* eos, int n_eos, const strata::kernels::SamplerParams* sp, const int32_t* pen_tail, int64_t n_tail, int pen_h,
+                 std::string& err) {
     if (g_window == nullptr) { err = "metal chain: no decode window"; return false; }
-    return g_window->gr_begin(W, T, p, chain_lim(bound, produced, max_new, hold_n, hold_id), eos, n_eos, err);
+    Window::GrSamp gs;
+    gs.sp = sp;
+    gs.tail = pen_tail;
+    gs.n_tail = n_tail;
+    gs.h = pen_h;
+    return g_window->gr_begin(W, T, p, chain_lim(bound, produced, max_new, hold_n, hold_id), eos, n_eos, gs, err);
 }
 bool chain_accept(int* a, int32_t* out3, uint32_t* nf, std::string& err) {
     Window::GrAcc acc;

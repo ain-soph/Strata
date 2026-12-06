@@ -527,6 +527,7 @@ private:
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
     void ple_cpu(int T);
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head);
+    void embed_all_rows(int ty);
     // STRATA_METAL_ENC_DUMP=<file> (a check, off by default): every newly encoded window's dispatch list written out (pipeline
     // key, arguments, grids, barriers), its registered position slots masked, so that two builds can be compared list for list
     void enc_dump(const char* what, const std::pair<int, int>& key, const std::vector<mtl::Dispatch>& ds,
@@ -3011,6 +3012,23 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
                              nwin, nbad_win, nbad_val, (double) maxabs);
         }
     }
+    {   // STRATA_METAL_ROWHASH=<file> (a check, off by default; win_indep): one line a head window row: its position, its input token,
+        // the window's tokens before it, a 64-bit hash of the row's logits (the float bits).  Rows that saw the same tokens at the same
+        // positions must hash the same whatever the window size and the row's place in it (bench/rowhash.py compares two runs).
+        static FILE* rh = [] { const char* e = std::getenv("STRATA_METAL_ROWHASH"); return e && *e ? std::fopen(e, "w") : nullptr; }();
+        if (rh && head && !rows_) {
+            for (int t = 0; t < Tn; ++t) {
+                const uint8_t* b = (const uint8_t*) (lm_.as<float>() + (size_t) t * n_vocab_);
+                uint64_t h = 1469598103934665603ull;
+                for (size_t i = 0; i < (size_t) n_vocab_ * 4; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+                std::fprintf(rh, "%lld %d %d %d", (long long) (pos0 + t), Tn, t, tokens[t]);
+                for (int u = 0; u < t; ++u) std::fprintf(rh, "%c%d", u == 0 ? ' ' : ',', tokens[u]);
+                if (t == 0) std::fprintf(rh, " -");
+                std::fprintf(rh, " %016llx\n", (unsigned long long) h);
+            }
+            std::fflush(rh);
+        }
+    }
     logpos(Tn, tokens, pos0, head);
     if (Tn == 1) hp_ = 1 - hp_;   // the window committed its first row in the step
     last_head_ = head;
@@ -3841,12 +3859,58 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
                 std::fprintf(stderr, "strata metal: the GPU embedding differs from the host's: a command buffer per step\n");
                 chain_ = false;
             }
+            if (const char* ea = std::getenv("STRATA_METAL_EMBED_CHECK"); chain_ && ea && std::string(ea) == "all") embed_all_rows(ty);
         }
     }
     std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
                  gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
                  dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
     return true;
+}
+
+// STRATA_METAL_EMBED_CHECK=all (a check at load, off by default): mtp_embed_<type> (the GPU-driven rounds' and the MTP chain's token
+// embedding) against the host's dequant (Window::run's rows) for EVERY row of the vocabulary, bit for bit (the float bits, tolerance 0).
+// Prints the count; a mismatch stops the engine (the rounds would read other embeddings than the host path).
+void Window::embed_all_rows(int ty) {
+    const gguf::Tensor& te = T("token_embd.weight");
+    const size_t rb = ref::row_bytes(te.type, N);
+    constexpr int B = 2048;
+    mtl::Buffer ids = cx_->alloc(4 * B), y = cx_->alloc((size_t) B * N * 4);
+    const std::string fn = "mtp_embed_" + std::to_string(ty);
+    std::vector<float> ref_row(N);
+    int64_t bad_bits = 0, bad_val = 0, first_bad = -1;
+    const double t0 = now_ms();
+    for (int64_t v0 = 0; v0 < n_vocab_; v0 += B) {
+        const int n = (int) std::min<int64_t>(B, n_vocab_ - v0);
+        std::vector<mtl::Dispatch> ds;
+        nb_ = false;
+        for (int k = 0; k < n; ++k) {
+            ids.as<int32_t>()[k] = (int32_t) (v0 + k);
+            mtl::Dispatch d;
+            d.p = P(lchain_, fn, {}, fn);
+            struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, (uint32_t) k};
+            d.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(ids), mtl::Arg::B(posv_), mtl::Arg::B(y, (size_t) k * N * 4), mtl::Arg::V(ea)};
+            d.tg[0] = 256;
+            nb_ = k > 0;
+            push(ds, d);
+        }
+        cx_->run_graph(ds);
+        for (int k = 0; k < n; ++k) {
+            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) (v0 + k) * rb, ref_row.data(), N);
+            const float* g = y.as<float>() + (size_t) k * N;
+            if (std::memcmp(g, ref_row.data(), (size_t) N * 4) != 0) {
+                ++bad_bits;
+                if (first_bad < 0) first_bad = v0 + k;
+                for (int i = 0; i < N; ++i)
+                    if (!(g[i] == ref_row[i])) { ++bad_val; break; }
+            }
+        }
+    }
+    cx_->free(ids);
+    cx_->free(y);
+    std::fprintf(stderr, "strata metal: EMBED_CHECK all rows: %lld rows of type %d, %lld differ in their bits (%lld in value; first %lld), %.0f ms\n",
+                 (long long) n_vocab_, ty, (long long) bad_bits, (long long) bad_val, (long long) first_bad, now_ms() - t0);
+    if (bad_bits != 0) { std::fprintf(stderr, "strata metal: EMBED_CHECK FAILED\n"); std::exit(70); }
 }
 
 void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, mtl::Buffer& Rb, const mtl::Buffer& bo,

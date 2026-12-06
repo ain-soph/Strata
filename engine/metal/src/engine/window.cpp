@@ -1882,6 +1882,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool m4 = !m5_layout();
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
+        // K2 (2026-12-05, M5 Ultra, Qwen4 UD-Q6_K_XL): a K-quant down on the M5 layout takes one row a lane (4,1,4, was 4,2,4):
+        // STEPPROF T1/T2/T3 6.58/7.71/8.38 -> 6.25/7.49/8.30 ms, serve decode +1.4%; the lane order is the same (bitwise).
+        // STRATA_METAL_MOE_DN overrides it.
+        if (!m4 && (td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K)) dr = 1;
         static const auto parse = [](const char* name, int* o) {
             const char* e = std::getenv(name);
             return e && std::sscanf(e, "%d,%d,%d", &o[0], &o[1], &o[2]) == 3;
@@ -1904,7 +1908,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // K6, STRATA_METAL_KQ_DPREP (opt-in, bitwise): a K-quant down (Q2_K..Q6_K) reads h's prepared slices instead of forming
         // them per thread and row from the raw h (moe_down_k's XD).  gu[:L,R,S]: moe_gu writes them (MOE_HPREP; a gate/up tile of
         // whole 16-row blocks, default 32,1,16), the down is moe_downp_ (X<F>);  tg: moe_downs_ forms them once per threadgroup.
-        static const std::string kq_dprep = [] { const char* e = std::getenv("STRATA_METAL_KQ_DPREP"); return std::string(e ? e : ""); }();
+        // default tg (2026-12-05: serve decode +1.6% on Qwen4 UD-Q6_K_XL, bitwise; the gu form measured -1.3%); =0 the old moe_down_k
+        static const std::string kq_dprep = [] { const char* e = std::getenv("STRATA_METAL_KQ_DPREP"); return std::string(e ? e : "tg"); }();
         const bool kq_dn = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         int hprep = 0;           // the MOE_HPREP kind (2 / 4) when moe_gu writes the prepared h
         bool dn_staged = false;  // moe_downs_

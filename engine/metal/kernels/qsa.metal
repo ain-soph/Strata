@@ -264,7 +264,8 @@ kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const flo
     float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
     if (b < last_bid)   // some row reads block b from the pooled table
         for (int i = 0; i < 4; ++i) kp[i] = pooled[b * ID + lane + 32 * i];
-    for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
+    if (b >= ((a.pos0 + 1) >> 2))   // some row's tail block (the dead key): only the last few blocks
+        for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
     const uint stride = a.max_cells / 4 + 2;
     for (uint t = 0; t < nt; ++t) {
         const uint n_kv = a.pos0 + t + 1, n_bid = n_kv >> 2;
@@ -289,9 +290,10 @@ static inline uint okey(float f) {
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
-// (ttft-opt) function constant 10 = false: the old per-lane atomics (A/B); default on
+// (ttft-opt) function constant 10 = true: the simdgroup-aggregated increments; default off - measured slower (M5 Ultra, 229K
+// scores a row: qsa_topk 20.6 -> 35.6 ms a 2048-row chunk, qsa_topk2 0.25 -> 0.83 ms a row): the bins are not concentrated enough
 constant bool QSA_AGG_HIST [[function_constant(10)]];
-constant bool agg_hist = !is_function_constant_defined(QSA_AGG_HIST) || QSA_AGG_HIST;
+constant bool agg_hist = is_function_constant_defined(QSA_AGG_HIST) && QSA_AGG_HIST;
 // (ttft-opt, K9) the radix histogram's increments aggregated per simdgroup: the lanes that hit the same bin add once (the
 // first pass sees the scores' top byte - sign and exponent - in a few bins, so 1024 threads were serialised on a handful of
 // atomics).  The counts are the same integers, so the selection is bitwise the same.  `w` = 0: the lane adds nothing.

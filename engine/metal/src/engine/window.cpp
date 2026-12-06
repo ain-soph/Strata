@@ -1014,11 +1014,10 @@ private:
     int gr_neos_ = 0;               // the end tokens in geos_
     mtl::Buffer gctl_, gring_, gchR_, glim_, geos_, gnf_, glp_;
     struct GrVar { std::vector<mtl::Dispatch> ds; std::vector<size_t> waits; std::vector<std::pair<size_t, int>> sigs; };
-    // publish events a round: 3 (after chain_accept, draft 0, draft 1) or 1 (STRATA_METAL_CHAIN_PUB=1: after draft 1 only).  3 is
-    // the default and measured faster: the outputs come ~1 ms before the drafts, so the next window's first PLE rows are read
-    // meanwhile (with 1, the round's PLE wait grows to 0.6-0.8 ms and the chain is 2-4% slower), and a STOP that answers the
-    // round's tokens still lands before the next round is committed (the host path's reaction time between windows)
-    int gr_pubs_ = 3;
+    // three publish events a round (after chain_accept, draft 0, draft 1): the outputs come ~1 ms before the drafts, so the next
+    // window's first PLE rows are read meanwhile, and a STOP that answers the round's tokens still lands before the next round is
+    // committed (the host path's reaction time between windows).  (One event a round, after draft 1, was measured 2-4% slower on
+    // qwen4-fused and is not kept.)
     std::map<int, GrVar> gvar_;
     int gr_mq_qa_ = -1, gr_mq_am_ = -1;   // mtp_encode inside a round: its QsaArgs from gctl_ at these offsets
     GrVar& gr_var(int Tn, int hp, bool sel);
@@ -4636,7 +4635,7 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
     struct U2 { uint32_t a, b; };
     one("chain_accept", {mtl::Arg::B(gctl_), mtl::Arg::B(tokout_), mtl::Arg::B(gring_), mtl::Arg::V(U1{(uint32_t) Tn}),
                          mtl::Arg::B(glim_), mtl::Arg::B(geos_), mtl::Arg::B(gnf_, NF_OUT)}, 1, 1, 32);
-    if (gr_pubs_ == 3) v.sigs.push_back({ds.size(), 1});   // publish 1: the accepted count, the outputs, the mask
+    v.sigs.push_back({ds.size(), 1});   // publish 1: the accepted count, the outputs, the mask
     one("chain_ids", {mtl::Arg::B(gctl_), mtl::Arg::B(mqids_), mtl::Arg::V(U2{(uint32_t) G_BUD, (uint32_t) (G_BUD - 1)})}, (G_BUD + 255) / 256, 2, 256);   // (mtp_encode's span)
     if (qsa_undo_ && Tn > 1)
         for (int qi = 0; qi < (int) tail_.size(); ++qi) {
@@ -4672,13 +4671,13 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
     mtp_encode(ds, gchR_, 0, 1, nullptr, 0, true, MAXT - 1, 0);
     mtp_pick(ds, 0, true);
     one("chain_mark", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(dprob_), mtl::Arg::B(gring_), mtl::Arg::V(U1{0})}, 1, 1, 32);
-    if (gr_pubs_ == 3) v.sigs.push_back({ds.size(), 2});   // publish 2: draft 0
+    v.sigs.push_back({ds.size(), 2});   // publish 2: draft 0
     gr_mq_qa_ = (int) CS_MS;
     gr_mq_am_ = (int) (CS_MS + 256);
     mtp_encode(ds, mR_, 0, 1, nullptr, 0, true, 0, 1);
     mtp_pick(ds, 1, false);
     one("chain_mark", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(dprob_), mtl::Arg::B(gring_), mtl::Arg::V(U1{1})}, 1, 1, 32);
-    v.sigs.push_back({ds.size(), 3});   // publish 3: draft 1 (with one publish a round: everything above too)
+    v.sigs.push_back({ds.size(), 3});   // publish 3: draft 1
     gr_mq_qa_ = gr_mq_am_ = -1;
     one("chain_next", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(gring_)}, 1, 1, 32);
     // ---- the GDN fold of the kept rows: the tail the next round's buffer is committed behind
@@ -4854,7 +4853,6 @@ void Window::gr_init() {
     if (gr_logpos_) glp_ = cx_->alloc(4 * 4 * (size_t) n_vocab_);
     const char* e = std::getenv("STRATA_METAL_CHAIN_T1FOLD");
     gr_t1fold_ = !(e && std::string(e) == "0");
-    if (const char* pe = std::getenv("STRATA_METAL_CHAIN_PUB")) gr_pubs_ = std::atoi(pe) == 1 ? 1 : 3;
     if (const char* v = std::getenv("STRATA_METAL_CHAIN_PUB_S"); v && std::atof(v) > 0) gr_pub_s_ = std::atof(v);
     if (const char* v = std::getenv("STRATA_METAL_CHAIN_DRAIN_S"); v && std::atof(v) > 0) gr_drain_s_ = std::atof(v);
     if (const char* f = std::getenv("STRATA_METAL_CHAIN_FAULT")) {   // <gather|fold|hang>:<n>[:<marker file>] (with a marker: once, while it is absent)
@@ -4879,8 +4877,8 @@ void Window::gr_init() {
     st[ST_MAXT] = MAXT;
     st[ST_NV] = (uint32_t) n_vocab_;
     gr_ready_ = true;
-    std::fprintf(stderr, "strata metal: GPU-driven decode rounds on (STRATA_METAL_CHAIN; one-row windows fold %s; %d publish event%s a round)\n",
-                 gr_t1fold_ ? "at the round's end" : "in the step", gr_pubs_, gr_pubs_ == 1 ? "" : "s");
+    std::fprintf(stderr, "strata metal: GPU-driven decode rounds on (STRATA_METAL_CHAIN; one-row windows fold %s; 3 publish events a round)\n",
+                 gr_t1fold_ ? "at the round's end" : "in the step");
 }
 
 // STRATA_METAL_CHAIN=1: the rounds' dispatch lists (and the pipelines they compile) built at load, not in the first request
@@ -4967,7 +4965,7 @@ bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, 
 
 bool Window::gr_accept(GrAcc& acc, std::string& err) {
     const double t0 = now_ms();
-    if (!gr_publish(gr_round_, gr_pubs_ == 3 ? 1 : 3, err)) return false;
+    if (!gr_publish(gr_round_, 1, err)) return false;
     uint64_t w[4], wm;
     for (int k = 0; k < 4; ++k) w[k] = ring_word(gring_, gr_round_, k);
     wm = ring_word(gring_, gr_round_, 9);
@@ -5003,7 +5001,7 @@ bool Window::gr_accept(GrAcc& acc, std::string& err) {
 
 bool Window::gr_next(float min_p, int cap, GrNext& nx, std::string& err) {
     const double t0 = now_ms();
-    if (gr_pubs_ == 3 && !gr_publish(gr_round_, 2, err)) return false;
+    if (!gr_publish(gr_round_, 2, err)) return false;
     const uint64_t v0 = ring_word(gring_, gr_round_, 4), v1 = ring_word(gring_, gr_round_, 5);
     if (!ring_has(v0, gr_round_, gr_gen_) || !ring_has(v1, gr_round_, gr_gen_)) { err = "metal chain: draft 0's ring words are not its round's"; return false; }
     nx.d[0] = (int32_t) (uint32_t) v0;
@@ -5024,7 +5022,7 @@ bool Window::gr_next(float min_p, int cap, GrNext& nx, std::string& err) {
             main_ss_->ple.table->prefetch_rows(rows + strata::kernels::PLE_N_HEADS);
         }
         if (cap >= 3) {
-            if (gr_pubs_ == 3 && !gr_publish(gr_round_, 3, err)) return false;
+            if (!gr_publish(gr_round_, 3, err)) return false;
             const uint64_t u0 = ring_word(gring_, gr_round_, 6), u1 = ring_word(gring_, gr_round_, 7);
             if (!ring_has(u0, gr_round_, gr_gen_) || !ring_has(u1, gr_round_, gr_gen_)) { err = "metal chain: draft 1's ring words are not its round's"; return false; }
             nx.d[1] = (int32_t) (uint32_t) u0;

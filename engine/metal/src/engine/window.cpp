@@ -1020,10 +1020,19 @@ private:
     // qwen4-fused and is not kept.)
     std::map<int, GrVar> gvar_;
     int gr_mq_qa_ = -1, gr_mq_am_ = -1;   // mtp_encode inside a round: its QsaArgs from gctl_ at these offsets
-    GrVar& gr_var(int Tn, int hp, bool sel);
+    GrVar& gr_var(int Tn, int hp, bool sel, bool split);
     void gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp);
-    void* gr_encode(int Tn, int hp, bool sel, int64_t round, uint64_t ev, int pre_fold, int pre_fold_hp, bool iota);
+    void* gr_encode(int Tn, int hp, bool sel, bool split, int64_t round, uint64_t ev, int pre_fold, int pre_fold_hp, bool iota);
     bool gr_sel(int64_t p, int Tn) const { return !(fuse_ && p + Tn <= G_BUD); }
+    // (ttft-opt) a selecting window at pos0 takes the split selection (qsa_topk_part + qsa_topk_merge) past ~256K cells
+    // (qsa_select_bench: 116K 0.041 -> 0.10 ms, 915K 0.25 -> 0.18 a row); STRATA_METAL_TOPK_SPLIT=0 never,
+    // STRATA_METAL_TOPK_SPLIT_MIN=cells the threshold.  Window::run and the GPU-driven rounds take this one rule; the ids are
+    // bitwise those of qsa_topk2 either way, only the time differs.
+    bool tk_split_at(int64_t pos0, int Tn, bool sel) const {
+        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
+        static const int64_t min_cells = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 262144;
+        return on && sel && !rows_ && pos0 + Tn > min_cells;
+    }
     void gr_precode();
     void gr_ple_rows(const int32_t* tok, int n, uint32_t* rows) const;
     bool gr_gather(int Tn, std::string& err);
@@ -1044,6 +1053,7 @@ private:
     int32_t gr_W_[3] = {}, gr_out_[3] = {}, gr_nd_[2] = {};
     int64_t gr_mrope_hi_ = 0;
     void* gr_pre_[4][2] = {};       // the next round's encoded buffers by (T, sel)
+    bool gr_pre_split_[4][2] = {};  // ... and whether each takes the split selection (tk_split_at at the round's lowest start)
     int64_t gr_pre_round_ = -1;
     bool gr_pre_iota_ = false;      // they restore the identity cell lists first (the round before them selected)
     struct GrCb { void* cb; int T; int64_t round, p; int32_t W[3]; double t_commit; };
@@ -2520,12 +2530,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         }
     }
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
-    {   // (ttft-opt) the split selection pays past ~256K cells (qsa_select_bench: 116K 0.041 -> 0.10 ms, 915K 0.25 -> 0.18 a row);
-        // STRATA_METAL_TOPK_SPLIT=0 never, STRATA_METAL_TOPK_SPLIT_MIN=cells the threshold.  Part of the cached window's key.
-        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
-        static const int64_t min_cells = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 262144;
-        tk_split_now_ = on && sel && !rows_ && pos0 + Tn > min_cells;
-    }
+    tk_split_now_ = tk_split_at(pos0, Tn, sel);   // (ttft-opt; part of the cached window's key)
     if (sel) qdirty_ = true;
     else if (qdirty_) {
         for (int t = 0; t < MAXT; ++t)
@@ -4563,14 +4568,16 @@ void Window::gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp) {
 
 // one round's dispatch list for window size Tn, history parity hp and the QSA selection on/off (cached: only buffers and
 // gctl_ / glim_ offsets in it, no position; the publish signals and the PLE wait are marks at fixed indices)
-Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
-    const int key = ((Tn * 2 + hp) * 2 + (sel ? 1 : 0)) * 2 + (mrope_on() ? 1 : 0);
+Window::GrVar& Window::gr_var(int Tn, int hp, bool sel, bool split) {
+    const int key = (((Tn * 2 + hp) * 2 + (sel ? 1 : 0)) * 2 + (mrope_on() ? 1 : 0)) * 2 + (split && sel ? 1 : 0);
     auto it = gvar_.find(key);
     if (it != gvar_.end()) return it->second;
     GrVar& v = gvar_[key];
     std::vector<mtl::Dispatch>& ds = v.ds;
     const int hp_save = hp_;
+    const bool split_save = tk_split_now_;
     hp_ = hp;
+    tk_split_now_ = split && sel;   // (the selection's form is the list's, not the last Window::run's)
     // layer() decides the selection from the position (pos0 + T > the budget); the real positions come from gctl_
     const int64_t pos0 = sel ? (int64_t) G_BUD : 0;
     std::vector<std::pair<int, int>> rec;
@@ -4608,6 +4615,7 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
     f16_enc_ = false;
     gr_nocommit_ = false;
     hp_ = hp_save;
+    tk_split_now_ = split_save;
     // the window's position slots (pos_slots.h) bound to gctl_, where chain_next writes pos_slot_value for the next round (Window::run
     // patches them inline instead): POS_QSA / POS_SCORE at CS_QA + 256 (T - 1), POS_MERGE at CS_QM, POS_SCORE's grid at CS_GRID + 16 (T - 1)
     for (const auto& [i, slot] : rec) {
@@ -4682,14 +4690,15 @@ Window::GrVar& Window::gr_var(int Tn, int hp, bool sel) {
     one("chain_next", {mtl::Arg::B(gctl_), mtl::Arg::B(dout_), mtl::Arg::B(gring_)}, 1, 1, 32);
     // ---- the GDN fold of the kept rows: the tail the next round's buffer is committed behind
     if (Tn > 1 || gr_t1fold_) gr_fold(ds, Tn, hp);
+    if (split && sel) std::fprintf(stderr, "strata metal: GPU-driven rounds: a split-selection round list (T %d, history %d)\n", Tn, hp);
     return v;
 }
 
 // round `round`'s buffer: the host path's pending fold first (Window::run does it at a window's start) and / or the identity cell
 // lists (iota: the round before selected and this one does not), then the cached list; the PLE wait (event value ev) and the
 // three publish signals (pub_v(round, 1..3)) at the list's marks
-void* Window::gr_encode(int Tn, int hp, bool sel, int64_t round, uint64_t ev, int pre_fold, int pre_fold_hp, bool iota) {
-    GrVar& v = gr_var(Tn, hp, sel);
+void* Window::gr_encode(int Tn, int hp, bool sel, bool split, int64_t round, uint64_t ev, int pre_fold, int pre_fold_hp, bool iota) {
+    GrVar& v = gr_var(Tn, hp, sel, split);
     std::vector<mtl::Dispatch> pre;
     if (pre_fold > 0) {
         nb_ = false;
@@ -4737,8 +4746,10 @@ void Window::gr_precode() {
     for (int Tn = 1; Tn <= 3; ++Tn) {
         const bool s_lo = gr_sel(gr_p_ + 1, Tn), s_hi = gr_sel(gr_p_ + gr_T_, Tn);
         for (int s = 0; s < 2; ++s)
-            if ((s == 1) == s_lo || (s == 1) == s_hi)
-                gr_pre_[Tn][s] = gr_encode(Tn, gr_hp_ ^ 1, s == 1, gr_round_ + 1, gr_ev_ + 1, 0, 0, s == 0 && gr_pre_iota_);
+            if ((s == 1) == s_lo || (s == 1) == s_hi) {
+                gr_pre_split_[Tn][s] = tk_split_at(gr_p_ + 1, Tn, s == 1);
+                gr_pre_[Tn][s] = gr_encode(Tn, gr_hp_ ^ 1, s == 1, gr_pre_split_[Tn][s], gr_round_ + 1, gr_ev_ + 1, 0, 0, s == 0 && gr_pre_iota_);
+            }
     }
     gr_pre_round_ = gr_round_ + 1;
     gstat_.enc_ms += now_ms() - t0;
@@ -4889,7 +4900,7 @@ void Window::gr_prewarm() {
     gr_init();
     for (int Tn = 1; Tn <= 3; ++Tn)
         for (int hp = 0; hp < 2; ++hp)
-            for (int sel = 0; sel < 2; ++sel) gr_var(Tn, hp, sel == 1);
+            for (int sel = 0; sel < 2; ++sel) gr_var(Tn, hp, sel == 1, false);   // (split lists: built at the first round past the threshold)
     std::fprintf(stderr, "strata metal: GPU-driven rounds: 12 round lists built in %.0f ms\n", now_ms() - t0);
 }
 
@@ -4949,7 +4960,7 @@ bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, 
     if (!gr_gather(Tn, err)) return false;   // (nothing committed yet)
     cx_->chain_signal(++gr_ev_);
     gr_ev_hi_ = gr_ev_;
-    void* cb = gr_encode(Tn, gr_hp_, sel, gr_round_, gr_ev_, pend_fold_, 1 - hp_, false);
+    void* cb = gr_encode(Tn, gr_hp_, sel, tk_split_at(p, Tn, sel), gr_round_, gr_ev_, pend_fold_, 1 - hp_, false);
     pend_fold_ = 0;
     cx_->commit_cb(cb);
     GrCb c{cb, Tn, gr_round_, p, {gr_W_[0], gr_W_[1], gr_W_[2]}, now_ms()};
@@ -5059,10 +5070,12 @@ bool Window::gr_submit(int Tn, const GrLimits& lim, std::string& err) {
     if (sel) qdirty_ = true;
     else if (qdirty_) { iota = true; qdirty_ = false; }
     void* cb = nullptr;
-    if (gr_pre_round_ == gr_round_ + 1 && (sel || gr_pre_iota_ == iota)) std::swap(cb, gr_pre_[Tn][sel ? 1 : 0]);
+    const bool split = tk_split_at(pn, Tn, sel);
+    if (gr_pre_round_ == gr_round_ + 1 && (sel || gr_pre_iota_ == iota) && gr_pre_split_[Tn][sel ? 1 : 0] == split)
+        std::swap(cb, gr_pre_[Tn][sel ? 1 : 0]);
     if (cb == nullptr) {
         ++gstat_.slow_enc;
-        cb = gr_encode(Tn, gr_hp_ ^ 1, sel, gr_round_ + 1, gr_ev_ + 1, 0, 0, iota);
+        cb = gr_encode(Tn, gr_hp_ ^ 1, sel, split, gr_round_ + 1, gr_ev_ + 1, 0, 0, iota);
     }
     gr_set_lim(gr_round_ + 1, Tn, pn, lim);
     gr_mrope_ahead(pn);

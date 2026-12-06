@@ -517,8 +517,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               G_QPREP, nT, 256);
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
-                // (ttft-opt, K9) STRATA_PROMPT_SCORE_SWAP=0: the old grid order (see qsa_prompt.metal function constant 9)
-                static const bool sswap = !(std::getenv("STRATA_PROMPT_SCORE_SWAP") && std::string(std::getenv("STRATA_PROMPT_SCORE_SWAP")) == "0");
+                // (ttft-opt, K9) STRATA_PROMPT_SCORE_SWAP=1: the swapped grid order (qsa_prompt.metal function constant 9); off by
+                // default: bitwise the same and no faster (qsa_select_bench 915K: 19.55 -> 19.53 ms, the fp32 matrix units bound it)
+                static const bool sswap = std::getenv("STRATA_PROMPT_SCORE_SWAP") && std::string(std::getenv("STRATA_PROMPT_SCORE_SWAP")) == "1";
                 const uint32_t gb = (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), gt = (uint32_t) ((nT + 15) / 16);
                 if (b.k4)
                     D(sswap ? P_(b.lqsa, "qsa_score_mm", mtl::Constants().b(9, true), "qsa_score_mm#swap") : P_(b.lqsa, "qsa_score_mm"),

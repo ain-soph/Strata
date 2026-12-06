@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <unistd.h>
 #include "mtl_rt.h"
 #include "resource_path.h"
 
@@ -882,13 +883,24 @@ bool Context::cb_done(void* token) {
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) token;
     return cb.status >= MTLCommandBufferStatusCompleted;
 }
-bool Context::cb_wait(void* token, double* gpu_start, double* gpu_end, std::string* error) {
+bool Context::cb_wait(void* token, double* gpu_start, double* gpu_end, std::string* error, double timeout_s, bool* timed_out) {
+    if (timed_out) *timed_out = false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>) token;
         const auto t0 = std::chrono::steady_clock::now();
-        while (cb.status < MTLCommandBufferStatusCompleted &&
-               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
-        if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+        auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        while (cb.status < MTLCommandBufferStatusCompleted && since() < 20e-3) {}
+        if (cb.status < MTLCommandBufferStatusCompleted) {
+            if (timeout_s <= 0.0) [cb waitUntilCompleted];
+            else {   // a bounded wait: poll (a stuck buffer - one that waits for an event nobody signals - never completes)
+                while (cb.status < MTLCommandBufferStatusCompleted && since() < timeout_s) usleep(200);
+                if (cb.status < MTLCommandBufferStatusCompleted) {
+                    if (timed_out) *timed_out = true;
+                    if (error) *error = "the command buffer did not complete within " + std::to_string(timeout_s) + " s";
+                    return false;
+                }
+            }
+        }
         if (cb.status != MTLCommandBufferStatusCompleted) {
             const char* m = cb.error != nil ? [[cb.error localizedDescription] UTF8String] : "status not completed";
             std::fprintf(stderr, "mtl: chained command buffer failed: %s\n", m);

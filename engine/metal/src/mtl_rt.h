@@ -284,7 +284,10 @@ public:
     void commit_cb(void* cb);
     void drop_cb(void* cb);
     bool cb_done(void* cb);
-    bool cb_wait(void* cb, double* gpu_start, double* gpu_end, std::string* error = nullptr);
+    // timeout_s > 0: give up after that long (returns false, *timed_out = true; the buffer may still run: whatever it reads must
+    // stay alive, so the caller does not go on - the GPU-driven rounds end the process); <= 0: no limit
+    bool cb_wait(void* cb, double* gpu_start, double* gpu_end, std::string* error = nullptr, double timeout_s = 0.0,
+                 bool* timed_out = nullptr);
     void chain_signal(uint64_t v);       // the chain event's value from the host
     uint64_t chain_value() const;        // its value now
     // spin until the publish event reaches v: true; false when `newest` (the newest committed buffer, may be null) has completed

@@ -1059,6 +1059,13 @@ private:
     void nan_env();
     int nan_row_for(int64_t pos0, int Tn);
     int64_t fault_gather_ = -1, fault_fold_ = -1, n_gather_ = 0, n_reaped_ = 0;
+    // STRATA_METAL_CHAIN_FAULT=hang:<n>: the n-th round of the process waits for an event value nobody signals (a stuck buffer)
+    int64_t fault_hang_ = -1, gr_first_round_ = -1;
+    // the two deadlines (separate): a publish event (a round's results) and the drain (a buffer in flight completing, when the chain
+    // ends or fails).  Past the publish deadline the chain fails (ERR, the request ends); past the drain deadline the engine ends
+    // (ERR, exit: an unfinished buffer may still read the buffers it was encoded with), and the server starts it again.
+    // STRATA_METAL_CHAIN_PUB_S / STRATA_METAL_CHAIN_DRAIN_S (seconds; defaults 60 / 30)
+    double gr_pub_s_ = 60.0, gr_drain_s_ = 30.0;
     // STRATA_METAL_LOGPOS inside a chain: a one-row round's logits row (chain_lpcopy) logged when its buffer is reaped
     bool gr_logpos_ = false;
     void logpos_row(int Tn, const int32_t* tokens, int64_t pos0, const float* row);
@@ -4703,6 +4710,8 @@ void* Window::gr_encode(int Tn, int hp, bool sel, int64_t round, uint64_t ev, in
     const size_t k = pre.size();
     std::vector<mtl::Context::CbMark> m;
     for (size_t i : v.waits) m.push_back({i + k, mtl::Context::CB_WAIT, ev});
+    if (fault_hang_ > 0 && round == gr_first_round_ + fault_hang_ - 1)   // (STRATA_METAL_CHAIN_FAULT=hang:<n>: a value nobody signals)
+        m.push_back({0, mtl::Context::CB_WAIT, uint64_t(1) << 62});
     for (const auto& [i, j] : v.sigs) m.push_back({i + k, mtl::Context::CB_SIGNAL, pub_v(round, j)});
     std::stable_sort(m.begin(), m.end(), [](const auto& x, const auto& y) { return x.at < y.at; });
     if (k == 0) return cx_->encode_cb(v.ds, m);
@@ -4745,7 +4754,17 @@ void Window::gr_reap(bool block, int64_t upto) {
         gr_fly_.pop_front();
         double s = 0, e = 0;
         std::string msg;
-        bool ok = cx_->cb_wait(c.cb, &s, &e, &msg);
+        bool timed_out = false;
+        bool ok = cx_->cb_wait(c.cb, &s, &e, &msg, gr_drain_s_, &timed_out);
+        if (timed_out) {   // the drain deadline: the buffer may still read what it was encoded with, so nothing may be freed or reused
+            const std::string m = "metal chain: round " + std::to_string(c.round) + "'s command buffer did not finish within the drain deadline (" +
+                                  std::to_string(gr_drain_s_) + " s, STRATA_METAL_CHAIN_DRAIN_S): the engine ends so that the server can start it again";
+            std::fprintf(stderr, "strata metal: %s\n", m.c_str());
+            std::fflush(stderr);
+            std::printf("ERR %s\n", m.c_str());
+            std::fflush(stdout);
+            std::_Exit(3);
+        }
         if (ok && ++n_reaped_ == fault_fold_) { ok = false; msg = "STRATA_METAL_CHAIN_FAULT: an injected failure of a round's buffer"; }
         if (!ok) {
             if (!gr_failed_) gr_err_ = "metal chain: a round's command buffer failed (" + msg + ")";
@@ -4776,7 +4795,7 @@ void Window::gr_shutdown() {
 // wait for round's publish k (1 its outputs, 2 draft 0, 3 draft 1)
 bool Window::gr_publish(int64_t round, int k, std::string& err) {
     void* newest = gr_fly_.empty() ? nullptr : gr_fly_.back().cb;
-    if (!cx_->pub_wait(pub_v(round, k), newest, 60.0)) {
+    if (!cx_->pub_wait(pub_v(round, k), newest, gr_pub_s_)) {
         err = gr_failed_ ? gr_err_ : "metal chain: a round's publish event never came (its command buffer failed or hangs)";
         return false;
     }
@@ -4836,7 +4855,9 @@ void Window::gr_init() {
     const char* e = std::getenv("STRATA_METAL_CHAIN_T1FOLD");
     gr_t1fold_ = !(e && std::string(e) == "0");
     if (const char* pe = std::getenv("STRATA_METAL_CHAIN_PUB")) gr_pubs_ = std::atoi(pe) == 1 ? 1 : 3;
-    if (const char* f = std::getenv("STRATA_METAL_CHAIN_FAULT")) {   // <gather|fold>:<n>[:<marker file>] (with a marker: once, while it is absent)
+    if (const char* v = std::getenv("STRATA_METAL_CHAIN_PUB_S"); v && std::atof(v) > 0) gr_pub_s_ = std::atof(v);
+    if (const char* v = std::getenv("STRATA_METAL_CHAIN_DRAIN_S"); v && std::atof(v) > 0) gr_drain_s_ = std::atof(v);
+    if (const char* f = std::getenv("STRATA_METAL_CHAIN_FAULT")) {   // <gather|fold|hang>:<n>[:<marker file>] (with a marker: once, while it is absent)
         const std::string s = f;
         const size_t c1 = s.find(':'), c2 = c1 == std::string::npos ? c1 : s.find(':', c1 + 1);
         const std::string kind = s.substr(0, c1), marker = c2 == std::string::npos ? "" : s.substr(c2 + 1);
@@ -4846,6 +4867,7 @@ void Window::gr_init() {
             if (std::FILE* m = std::fopen(marker.c_str(), "w")) std::fclose(m);
         if (armed && kind == "gather") fault_gather_ = n;
         else if (armed && kind == "fold") fault_fold_ = n;
+        else if (armed && kind == "hang") fault_hang_ = n;
         std::fprintf(stderr, "strata metal: STRATA_METAL_CHAIN_FAULT=%s (test hook)%s\n", f, armed ? "" : ": the marker exists, not armed");
     }
     uint32_t* st = gr_st();
@@ -4901,6 +4923,7 @@ bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, 
     if (!ev.empty()) std::memcpy(geos_.ptr, ev.data(), 4 * ev.size());
     gr_neos_ = (int) ev.size();
     ++gr_gen_;   // (a ring word of an earlier chain, if one were read, fails its generation check)
+    if (gr_first_round_ < 0) gr_first_round_ = gr_round_;
     gr_set_lim(gr_round_, Tn, p, lim);
     // the first round's positions (chain_next writes the later ones)
     // (pos_slots.h: the same values chain_next writes for the later rounds)

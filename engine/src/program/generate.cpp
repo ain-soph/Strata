@@ -3706,6 +3706,25 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
 // runtime holds a sticky error, with "ERR fatal GPU error: ..." as its last stdout line: the server fails the request in flight with a 503
 // and starts the engine again on the next request, like any engine death.
 // STRATA_INJECT_FATAL=N (a test hook, off when unset): the Nth decode window fails with the text of a real fatal error, the same way.
+#if defined(STRATA_GPU_METAL)
+// STRATA_METAL_CHAIN: how many decode rounds ran GPU-driven and how many on the host path, by reason (the chain-ext gates check that the
+// requests meant for the chain do take it).  Cumulative over the process; one stderr line at the end of each request when the switch is on.
+struct ChainCount { long long chain = 0; std::map<std::string, long long> host; };
+static ChainCount& chain_count() { static ChainCount c; return c; }
+static void chain_count_round(bool chain, const char* why) {
+    if (chain) ++chain_count().chain;
+    else ++chain_count().host[why];
+}
+static void chain_count_report(const char* who) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_CHAIN"); return e != nullptr && std::string(e) == "1"; }();
+    if (!on) return;
+    const ChainCount& c = chain_count();
+    long long h = 0;
+    std::string by;
+    for (const auto& [k, v] : c.host) { h += v; by += (by.empty() ? "" : "; ") + k + ": " + std::to_string(v); }
+    std::fprintf(stderr, "strata %s: chain rounds %lld, host rounds %lld (%s)\n", who, c.chain, h, by.c_str());
+}
+#endif
 [[noreturn]] static void exit_gpu_fatal(const std::string& what) {
     std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
     std::fflush(stderr);
@@ -23674,9 +23693,10 @@ int main(int argc, char** argv) {
             // window here, after every buffer in flight has ended.  Inside a chain the window sizes follow the min-p rule alone (no
             // suffix lookups, no cost-table exploration).
             static const bool chain_env = [] { const char* e = std::getenv("STRATA_METAL_CHAIN"); return e != nullptr && std::string(e) == "1"; }();
+            std::string chain_why = "STRATA_METAL_CHAIN off";   // (the host rounds' reason, chain_count)
             const bool req_chain = [&] {
                 if (!chain_env) return false;
-                std::string why;
+                std::string& why = chain_why;
                 if (!use_mtp || req_df2) why = "no MTP drafter";
                 else if (gated_proposal) why = "probabilistic drafts";
                 else if (!req_sp.greedy || hist_n > 0 || !req_bias.empty()) why = "a sampled or penalised head";
@@ -23757,6 +23777,7 @@ int main(int argc, char** argv) {
                             ++rounds;
                             ++dec_windows;
                             dec_T += T;
+                            chain_count_round(true, "");
                         }
                         if (!strata::metal_engine::chain_next((float) req_spec_min_p, S_mtp, &Tn, d2, p2, err)) {
                             chain_err(err);
@@ -23795,6 +23816,8 @@ int main(int argc, char** argv) {
                     if (ended) break;
                     continue;
                 }
+                chain_count_round(false, !req_chain ? chain_why.c_str() : first_window ? "the first window" : p + 16 >= o.max_context ? "the context's end"
+                                                                                      : "after a chain (a guard-off non-finite round)");
 #endif
                 int T = 1;
                 policy.set_context(p);
@@ -24706,6 +24729,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+#if defined(STRATA_GPU_METAL)
+            chain_count_report("serve");
+#endif
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
@@ -26174,10 +26200,11 @@ int main(int argc, char** argv) {
         // emitted tokens are this loop's: the rounds compute the same rows; only the window sizes follow the min-p rule alone
         // (no suffix lookups inside a chain).  It starts after the first window and hands back to this loop near the context's end.
         // STRATA_SPEC_TRACE gets a line a round (T, a, 0, the round's wall time, the draft probabilities its T came from), as below.
+        std::string chain_why = "STRATA_METAL_CHAIN off";   // (the host rounds' reason, chain_count)
         const bool cli_chain = [&] {
             const char* e = std::getenv("STRATA_METAL_CHAIN");
             if (e == nullptr || std::string(e) != "1") return false;
-            std::string why;
+            std::string& why = chain_why;
             if (!use_mtp || spec_uses_df2) why = "no MTP drafter";
             else if (gated_proposal) why = "probabilistic drafts";
             else if (!(sp.greedy || sp.temperature <= 0.0f)) why = "a sampled head";
@@ -26221,6 +26248,7 @@ int main(int argc, char** argv) {
                     }
                     ++window_hist[(size_t) T];
                     ++rounds;
+                    chain_count_round(true, "");
                     drafts_total += T - 1;
                     drafts_ok += a;
                     ++accepted_hist[(size_t) a];
@@ -26266,6 +26294,7 @@ int main(int argc, char** argv) {
                 if (eos) break;
                 continue;   // max_new ends the loop; near the context's end the rounds below go on
             }
+            chain_count_round(false, !cli_chain ? chain_why.c_str() : first_window ? "the first window" : "the context's end");
 #endif
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
@@ -26554,6 +26583,9 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
         if (spec_cost) std::printf("%-24s %s\n", "spec cost table", policy.cost_table_text().c_str());
+#if defined(STRATA_GPU_METAL)
+        chain_count_report("generate");
+#endif
         if (!t_cycle.empty()) {
             std::printf("%-24s", "window cost (ms/round)");
             for (size_t i = 1; i < t_cycle_ms.size(); ++i)

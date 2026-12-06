@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     const auto L = strata_metal::lib_core(false, "#define STRATA_KQ_DOWN 1\n");
     const int lib = cx.compile(L.files, L.prelude);
-    const int E = bench ? 256 : 64, LAY = bench ? 8 : 1;
+    const int E = bench ? 256 : 64, LAY = bench ? 4 : 1;
     std::printf("device %s, %s experts: n_embd %d, n_ff %d, top-%d of %d, gate/up %d,%d,%d down %d,%d,%d, prepared gate/up %d,%d,%d\n",
                 cx.device_name().c_str(), tname.c_str(), N, NFF, TOPK, E, gu.L, gu.R, gu.S, dn.L, dn.R, dn.S, hgu.L, hgu.R, hgu.S);
     const size_t gu_row = ref::row_bytes(ty, N), d_row = ref::row_bytes(ty, NFF);

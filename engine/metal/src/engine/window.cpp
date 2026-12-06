@@ -1971,14 +1971,14 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (use_iq_gu && !gu_e) { gl = 16; gr = 1; gs = 4; }
         // K6, STRATA_METAL_KQ_DPREP (opt-in, bitwise): a K-quant down (Q2_K..Q6_K) reads h's prepared slices instead of forming
         // them per thread and row from the raw h (moe_down_k's XD).  gu[:L,R,S]: moe_gu writes them (MOE_HPREP; a gate/up tile of
-        // whole 16-row blocks, default 32,4,4), the down is moe_downp_ (X<F>);  tg: moe_downs_ forms them once per threadgroup.
+        // whole 16-row blocks, default 32,1,16), the down is moe_downp_ (X<F>);  tg: moe_downs_ forms them once per threadgroup.
         static const std::string kq_dprep = [] { const char* e = std::getenv("STRATA_METAL_KQ_DPREP"); return std::string(e ? e : ""); }();
         const bool kq_dn = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         int hprep = 0;           // the MOE_HPREP kind (2 / 4) when moe_gu writes the prepared h
         bool dn_staged = false;  // moe_downs_
         if (kq_dn && !stream_ && !m16 && !use_iq_gu && !had_gu(l) && !had_dn(l) && !kq_dprep.empty() && kq_dprep != "0") {
             if (kq_dprep.rfind("gu", 0) == 0) {
-                int o[3] = {32, 4, 4};
+                int o[3] = {32, 1, 16};
                 if (kq_dprep.size() > 3) std::sscanf(kq_dprep.c_str() + 3, "%d,%d,%d", &o[0], &o[1], &o[2]);
                 if (o[0] == 32 && (o[2] * o[1]) % 16 == 0) {
                     gl = o[0]; gr = o[1]; gs = o[2];

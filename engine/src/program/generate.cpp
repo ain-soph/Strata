@@ -15803,6 +15803,7 @@ int main(int argc, char** argv) {
             }
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
+        int64_t pp_cut_ckpt = 0;   // the checkpoint the current prompt segment ends on (turn, root, message, pin), else 0
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
         bool pp_tail_saved = false;
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
@@ -16063,6 +16064,23 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (use_mtp) {
+                // The Metal draft layer computes only the cells its attention can still read (MtpDrafter::first_needed_for):
+                // the prompt's tail, and the same margin before the next mid-prompt checkpoint this request may save, so a
+                // conversation restored there has its draft K/V (mtp_rows::next_checkpoint: the nearest one ahead; the tail
+                // checkpoint's lower bound in the chunks before the one that saves it).
+                int64_t next_ckpt = 0;
+                if (o.prompt_cache > 0) {
+                    strata::core::mtp_rows::Ahead ah;
+                    ah.pp_total = pp_total;
+                    ah.cut = pp_cut_ckpt;
+                    ah.periodic = o.prompt_cache_every > 0 ? pp_next_check : 0;
+                    ah.tail = o.prompt_cache_tail && o.prompt_cache_every > 0 && !multi_gpu && !pp_tail_saved;
+                    ah.max_chunk = mtp.prompt_chunk_max();
+                    next_ckpt = strata::core::mtp_rows::next_checkpoint(ah, p0, T);
+                }
+                mtp.set_next_checkpoint(next_ckpt);
+            }
             if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
@@ -16089,8 +16107,8 @@ int main(int argc, char** argv) {
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
             const bool tail_checkpoint = o.prompt_cache_tail && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
-                !multi_gpu && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
-                pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
+                !multi_gpu && !pp_tail_saved &&
+                strata::core::mtp_rows::tail_here(pp_total, done, T, o.short_read) &&   // T: this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
                 bool saved = false;
@@ -22342,6 +22360,7 @@ int main(int argc, char** argv) {
             pp_check_anchor = resume;
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
+            pp_cut_ckpt = 0;
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -23842,6 +23861,7 @@ int main(int argc, char** argv) {
             };
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
+                pp_cut_ckpt = (to == turn_at || to == root_at || to == message_at || to == pin_at) ? to : 0;
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {

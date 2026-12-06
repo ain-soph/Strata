@@ -522,6 +522,11 @@ private:
                  bool raw_only = false, bool comb_prev = false);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
     void ple_cpu(int T);
+    void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head);
+    // STRATA_METAL_ENC_DUMP=<file> (a check, off by default): every newly encoded window's dispatch list written out (pipeline
+    // key, arguments, grids, barriers), its registered position slots masked, so that two builds can be compared list for list
+    void enc_dump(const char* what, const std::pair<int, int>& key, const std::vector<mtl::Dispatch>& ds,
+                  const std::vector<std::pair<int, int>>& qsa, int Tn, bool head);
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
     // cells cell0..; with `full` (n == 1) the rest of the layer too and the draft head into mlm_/tokout_.  The
     // embedding rows go to memb_ rows erow..; tokens == nullptr: memb_ row erow already holds the embedding (put
@@ -2085,6 +2090,86 @@ void Window::ple_cpu(int Tn) {
     }
 }
 
+// The window's dispatches from the PLE projections to the head: Window::run's encoding, and the only one (a GPU-driven round
+// encodes its window with this too).  The caller has set rec_ (the position slots), f16_enc_, cuts_ / cut_l_, nb_ and put any
+// pending fold first; the embedding rows (R_) and the PLE table rows (emb_) are the caller's.
+void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) {
+    if (ple_on_) {
+        xprep(ds, emb_, XE_, N);
+        gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
+        nb_ = true;
+        gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
+    }
+    cur_inj_ = 0;
+    layer(ds, 0, Tn, pos0);
+    if (ple_on_) {
+        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
+        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
+        GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
+        mtl::Dispatch d1;
+        if (comb_fused(0)) {
+            const uint32_t tk = TOPK;
+            d1.p = P(lib_, "gr_norm_comb", {}, "gr_norm_comb");
+            d1.args = {mtl::Arg::B(R_), mtl::Arg::B(ye_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset),
+                       mtl::Arg::B(xn_), mtl::Arg::V(a), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::V(tk)};
+        } else {
+            d1.p = P(lib_, k_norm(), {}, k_norm());
+            d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
+                       mtl::Arg::V(a)};
+        }
+        d1.grid[0] = HC;
+        d1.grid[1] = Tn;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
+        struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
+        auto off = [&](const char* n) { return T(n).offset; };
+        mtl::Dispatch g1, g2, g3, g4;
+        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
+        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
+        g1.grid[0] = HC; g1.grid[1] = Tn; g1.tg[0] = 256;
+        push(ds, g1);
+        g2.p = g1.p;
+        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
+        g2.grid[0] = HC; g2.grid[1] = Tn; g2.tg[0] = 256;
+        nb_ = true;   // beside the key norm
+        push(ds, g2);
+        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
+        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+                   mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
+        g3.grid[0] = HC; g3.grid[1] = Tn; g3.tg[0] = 256;
+        push(ds, g3);
+        g4.p = rows_ && segs_ ? P(lple_, "ple_conv_add", mtl::Constants().b(32, true).b(34, true), "ple_conv_add#segs")
+             : rows_ ? P(lple_, "ple_conv_add", mtl::Constants().b(32, true), "ple_conv_add#rows") : P(lple_, "ple_conv_add", {}, "ple_conv_add");
+        g4.args = {mtl::Arg::B(rows_ ? pleBig_ : pleHist_), mtl::Arg::B(normW_), kw_arg(),
+                   mtl::Arg::B(gated_), mtl::Arg::B(R_), mtl::Arg::V(pa)};
+        if (rows_) g4.args.push_back(mtl::Arg::B(rinfo_));
+        g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
+        push(ds, g4);
+    }
+    loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
+    // ---- the final mixer and the head
+    const bool raw_out = dec_opt_ok() && !needs_xprep_extra(T("output.weight").type);
+    const bool comb_last = comb_fused(G_NL - 1);
+    gr_read(ds, "output_hc", true, XA_, true, Tn, raw_out, comb_last);
+    if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
+    if (head) {
+        ArgArgs a{(uint32_t) n_vocab_, 120};
+        mtl::Dispatch d1, d2;
+        d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
+        d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
+        d1.grid[0] = 120;
+        d1.grid[1] = Tn;
+        d1.tg[0] = 256;
+        push(ds, d1);
+        d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
+        d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
+        d2.grid[0] = Tn;
+        d2.tg[0] = 256;
+        push(ds, d2);
+    }
+}
+
 bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     pc_drain();
     flush_post();
@@ -2179,84 +2264,12 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
-    if (ple_on_) {
-        xprep(ds, emb_, XE_, N);
-        gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
-        nb_ = true;
-        gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
-    }
-    cur_inj_ = 0;
-    layer(ds, 0, Tn, pos0);
-    if (ple_on_) {
-        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
-        const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
-        GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
-        mtl::Dispatch d1;
-        if (comb_fused(0)) {
-            const uint32_t tk = TOPK;
-            d1.p = P(lib_, "gr_norm_comb", {}, "gr_norm_comb");
-            d1.args = {mtl::Arg::B(R_), mtl::Arg::B(ye_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset),
-                       mtl::Arg::B(xn_), mtl::Arg::V(a), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::V(tk)};
-        } else {
-            d1.p = P(lib_, k_norm(), {}, k_norm());
-            d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
-                       mtl::Arg::V(a)};
-        }
-        d1.grid[0] = HC;
-        d1.grid[1] = Tn;
-        d1.tg[0] = 256;
-        push(ds, d1);
-        // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
-        struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
-        auto off = [&](const char* n) { return T(n).offset; };
-        mtl::Dispatch g1, g2, g3, g4;
-        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
-        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
-        g1.grid[0] = HC; g1.grid[1] = Tn; g1.tg[0] = 256;
-        push(ds, g1);
-        g2.p = g1.p;
-        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
-        g2.grid[0] = HC; g2.grid[1] = Tn; g2.tg[0] = 256;
-        nb_ = true;   // beside the key norm
-        push(ds, g2);
-        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
-        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
-                   mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
-        g3.grid[0] = HC; g3.grid[1] = Tn; g3.tg[0] = 256;
-        push(ds, g3);
-        g4.p = rows_ && segs_ ? P(lple_, "ple_conv_add", mtl::Constants().b(32, true).b(34, true), "ple_conv_add#segs")
-             : rows_ ? P(lple_, "ple_conv_add", mtl::Constants().b(32, true), "ple_conv_add#rows") : P(lple_, "ple_conv_add", {}, "ple_conv_add");
-        g4.args = {mtl::Arg::B(rows_ ? pleBig_ : pleHist_), mtl::Arg::B(normW_), kw_arg(),
-                   mtl::Arg::B(gated_), mtl::Arg::B(R_), mtl::Arg::V(pa)};
-        if (rows_) g4.args.push_back(mtl::Arg::B(rinfo_));
-        g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
-        push(ds, g4);
-    }
-    loop_layers(ds, Tn, pos0);   // layers 1..NL-1 (the looped core visited T times when --loop-adapter)
-    // ---- the final mixer and the head
-    const bool raw_out = dec_opt_ok() && !needs_xprep_extra(T("output.weight").type);
-    const bool comb_last = comb_fused(G_NL - 1);
-    gr_read(ds, "output_hc", true, XA_, true, Tn, raw_out, comb_last);
-    if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
-    if (head) {
-        ArgArgs a{(uint32_t) n_vocab_, 120};
-        mtl::Dispatch d1, d2;
-        d1.p = P(lsmp_, "argmax_part", {}, "argmax_part");
-        d1.args = {mtl::Arg::B(lm_), mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::V(a)};
-        d1.grid[0] = 120;
-        d1.grid[1] = Tn;
-        d1.tg[0] = 256;
-        push(ds, d1);
-        d2.p = P(lsmp_, "argmax_final", {}, "argmax_final");
-        d2.args = {mtl::Arg::B(apv_), mtl::Arg::B(api_), mtl::Arg::B(tokout_), mtl::Arg::V(a)};
-        d2.grid[0] = Tn;
-        d2.tg[0] = 256;
-        push(ds, d2);
-    }
+    encode_window(ds, Tn, pos0, head);
     rec_ = nullptr;
     f16_enc_ = false;
     cuts_ = nullptr;
     cut_l_ = nullptr;
+    enc_dump("run", key, ds, cw.qsa, Tn, head);
     seg_T_ = Tn;
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
@@ -2338,6 +2351,56 @@ bool Window::finish_rows(int Tn, const int32_t* tokens, int32_t* out, double t0)
     // each row one slot's token; with draft rows (segments) the kept rows are known at commit_rows, which writes them
     if (dump_rt_ && pend_segs_.empty()) dump_routing_rows(rids_all_.as<int32_t>(), rwts_all_.as<float>(), Tn, G_NL, MAXT, TOPK);
     return true;
+}
+
+// STRATA_METAL_ENC_DUMP=<file>: the window's dispatch list, one line a dispatch: the pipeline's key, threadgroups, threads, the
+// barrier, the indirect grid, every argument (a buffer by the order it first appears in the list + its length and offset; the
+// weights by their offset; inline bytes in hex).  The registered position slots (Cached::qsa: QsaArgs.pos0, the score grid)
+// are masked: what is left does not depend on the position, so a variant's list is the same whichever window first built it.
+void Window::enc_dump(const char* what, const std::pair<int, int>& key, const std::vector<mtl::Dispatch>& ds,
+                      const std::vector<std::pair<int, int>>& qsa, int Tn, bool head) {
+    static FILE* f = [] {
+        const char* e = std::getenv("STRATA_METAL_ENC_DUMP");
+        return e && *e ? std::fopen(e, "a") : nullptr;
+    }();
+    if (f == nullptr) return;
+    std::map<int, int> kind;
+    for (const auto& [i, k] : qsa) kind[i] = k;
+    std::map<const void*, int> bid;
+    auto buf = [&](const mtl::Buffer* b) -> std::string {
+        if (b == &W_) return "W";
+        auto it = bid.find(b->ptr);
+        if (it == bid.end()) it = bid.emplace(b->ptr, (int) bid.size()).first;
+        return "b" + std::to_string(it->second) + ":" + std::to_string(b->bytes);
+    };
+    std::string out = std::string("enc ") + what + " key " + std::to_string(key.first) + "," + std::to_string(key.second) +
+                      " T " + std::to_string(Tn) + " head " + std::to_string(head ? 1 : 0) + " n " + std::to_string(ds.size()) + "\n";
+    char tmp[160];
+    for (size_t i = 0; i < ds.size(); ++i) {
+        const mtl::Dispatch& d = ds[i];
+        auto pk = pkey_of_.find(d.p);
+        const std::string& pn = pk != pkey_of_.end() ? pk->second : d.p->name;
+        auto kk = kind.find((int) i);
+        const int k = kk == kind.end() ? -1 : kk->second;
+        std::snprintf(tmp, sizeof tmp, " %zu %s g %u,%u,%u tg %u,%u,%u m %u b %d q %d", i, pn.c_str(), k == 2 ? 0u : d.grid[0],
+                      d.grid[1], d.grid[2], d.tg[0], d.tg[1], d.tg[2], d.tg_mem, d.barrier ? 1 : 0, k);
+        out += tmp;
+        if (d.indirect) out += " ind " + buf(d.indirect) + "+" + std::to_string(d.ind_off);
+        int last_v = -1;   // the registered slot: the dispatch's last inline argument (Window::run's patch)
+        for (size_t a = 0; a < d.args.size(); ++a)
+            if (!d.args[a].bytes.empty()) last_v = (int) a;
+        for (size_t a = 0; a < d.args.size(); ++a) {
+            const mtl::Arg& g = d.args[a];
+            if (g.buf) { out += " " + buf(g.buf) + "+" + std::to_string(g.off); continue; }
+            std::vector<uint8_t> v = g.bytes;
+            if (k >= 0 && (int) a == last_v && v.size() >= 4) std::memset(v.data(), 0, 4);   // QsaArgs.pos0
+            out += " v";
+            for (uint8_t c : v) { std::snprintf(tmp, sizeof tmp, "%02x", c); out += tmp; }
+        }
+        out += "\n";
+    }
+    std::fputs(out.c_str(), f);
+    std::fflush(f);
 }
 
 double Window::run_ds(Cached& c) {

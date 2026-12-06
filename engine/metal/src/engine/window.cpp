@@ -526,7 +526,11 @@ private:
                  bool raw_only = false, bool comb_prev = false);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
     void ple_cpu(int T);
-    void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head);
+    // how a window is encoded: Window::run's way (the default), or a GPU-driven round's (the PLE projections after layer 0, behind
+    // a wait the caller puts at the index pushed to `waits`); everything else is the same encoding
+    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; };
+    void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m);
+    void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) { encode_window(ds, Tn, pos0, head, EncMode()); }
     void embed_all_rows(int ty);
     // STRATA_METAL_ENC_DUMP=<file> (a check, off by default): every newly encoded window's dispatch list written out (pipeline
     // key, arguments, grids, barriers), its registered position slots masked, so that two builds can be compared list for list
@@ -2199,15 +2203,22 @@ void Window::ple_cpu(int Tn) {
 // encodes its window with this too).  The caller has set rec_ (the position slots), f16_enc_, cuts_ / cut_l_, nb_,
 // tk_split_now_ (part of the window key) and put any pending fold first; the embedding rows (R_) and the PLE table rows
 // (emb_) are the caller's.
-void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) {
-    if (ple_on_) {
+void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m) {
+    // the PLE projections (they read only emb_; layer 0 does not read what they write): first, or (a GPU-driven round) after
+    // layer 0, behind the event the host signals once the window's PLE table rows are in emb_
+    auto ple_proj = [&] {
         xprep(ds, emb_, XE_, N);
         gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
         nb_ = true;
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
-    }
+    };
+    if (ple_on_ && !m.ple_late) ple_proj();
     cur_inj_ = 0;
     layer(ds, 0, Tn, pos0);
+    if (ple_on_ && m.ple_late) {
+        if (m.waits) m.waits->push_back(ds.size());
+        ple_proj();
+    }
     if (ple_on_) {
         // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
         const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");

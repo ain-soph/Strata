@@ -21,6 +21,7 @@
 #include "stream.h"
 #include "geo.h"
 #include "pos_slots.h"
+#include "chain_ring.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
@@ -1036,6 +1037,7 @@ private:
     uint32_t* gr_st() const;
     // the host's view of the chain
     int64_t gr_round_ = 0;          // rounds ever run (the ring's tags and the publish values; never reset)
+    uint32_t gr_gen_ = 0;           // the chain's generation (ring tags, GrLim): +1 at every chain start and every slot change
     uint64_t gr_ev_ = 0;            // the chain event's last value the host signalled
     uint64_t gr_ev_hi_ = 0;         // the highest value a committed buffer waits for (signalled before any blocking wait)
     int64_t gr_p_ = 0;              // the current round's first cell
@@ -3350,6 +3352,7 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
 }
 
 void Window::select_main_slot(int slot) {
+    ++gr_gen_;   // (the GPU-driven rounds' generation: a slot change is a new one)
     // A staged host read only belongs to the previous request.
     pc_drain();
     pc_next_ = {};
@@ -3377,6 +3380,7 @@ void Window::select_main_slot(int slot) {
 
 // Both requests are idle. Move their logical ownership without copying the context.
 void Window::exchange_slots(int a, int b) {
+    ++gr_gen_;   // (the GPU-driven rounds' generation: a slot change is a new one)
     activate(0);
     const size_t set_a = (size_t) a + 1, set_b = (size_t) b + 1;
     std::swap(sets_[set_a], sets_[set_b]);
@@ -4464,14 +4468,22 @@ enum : int { ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9
 constexpr int RING_WORDS = 16;
 constexpr size_t LIM_SLOT = 256;                       // glim_: one GrLimDev a round, slot round & 3
 // msl/chain.metal GrLim
-struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; };
+struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; uint32_t gen; };
 struct GrEmbArgs { uint32_t n, row_bytes, j; };
 // a ring word, read after the round's publish event (the acquire fence orders the loads after the event's observation)
 inline uint64_t ring_word(const mtl::Buffer& ring, int64_t round, int k) {
     const volatile uint64_t* w = (const volatile uint64_t*) ring.ptr + (size_t) (round & 3) * RING_WORDS + (size_t) k;
     return *w;
 }
-inline bool ring_has(uint64_t v, int64_t round) { return (uint32_t) (v >> 32) == (uint32_t) (round + 1); }
+// a ring word's tag (chain_ring.h).  A word of the right round but another generation is a stale chain's (a request or a slot before
+// this one): said on stderr, then the caller's error ends the chain
+inline bool ring_has(uint64_t v, int64_t round, uint32_t gen) {
+    const int c = strata_metal::ring_check(v, round, gen);
+    if (c == 2)
+        std::fprintf(stderr, "strata metal: chain ring word of round %lld carries generation %u, the chain is at %u (a stale chain's)\n",
+                     (long long) round, (uint32_t) (v >> 32) & 0xFFu, gen & 0xFFu);
+    return c == 0;
+}
 // the publish event's values: round r signals 4r + 1 (chain_accept), 4r + 2 (draft 0), 4r + 3 (draft 1)
 inline uint64_t pub_v(int64_t round, int k) { return 4 * (uint64_t) round + (uint64_t) k; }
 inline int32_t clamp30(int64_t v) { return (int32_t) std::clamp<int64_t>(v, -(int64_t(1) << 30), int64_t(1) << 30); }
@@ -4784,6 +4796,7 @@ void Window::gr_set_lim(int64_t round, int Tn, int64_t p, const GrLimits& lim) {
     L.n_eos = (uint32_t) gr_neos_;
     L.nan_row = nan_row_for(p, Tn);
     L.nan_all = nan_all_ ? 1u : 0u;
+    L.gen = gr_gen_;
 }
 
 void Window::nan_env() {
@@ -4887,22 +4900,25 @@ bool Window::gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, 
     if (geos_.bytes < 4 * ev.size()) geos_ = cx_->alloc(4 * ev.size());
     if (!ev.empty()) std::memcpy(geos_.ptr, ev.data(), 4 * ev.size());
     gr_neos_ = (int) ev.size();
+    ++gr_gen_;   // (a ring word of an earlier chain, if one were read, fails its generation check)
     gr_set_lim(gr_round_, Tn, p, lim);
     // the first round's positions (chain_next writes the later ones)
-    auto qa = [&](size_t off, uint32_t pos, uint32_t n) {
-        QsaArgs a{pos, 0, (uint32_t) max_cells_, n, eps_};
-        std::memcpy(gctl_.as<uint8_t>() + off, &a, sizeof a);
+    // (pos_slots.h: the same values chain_next writes for the later rounds)
+    auto qa = [&](size_t off, int slot, int n) {
+        const PosVal v = pos_patch(slot, p, n);
+        std::memcpy(gctl_.as<uint8_t>() + off, &v.a, sizeof v.a);
+        return v;
     };
     for (int t = 1; t <= 3; ++t) {
-        qa(CS_QA + 256 * (size_t) (t - 1), (uint32_t) p, (uint32_t) t);
+        const PosVal v = qa(CS_QA + 256 * (size_t) (t - 1), strata_metal::POS_SCORE, t);
         uint32_t* g = (uint32_t*) (gctl_.as<uint8_t>() + CS_GRID + 16 * (size_t) (t - 1));
-        g[0] = (uint32_t) (((p + t) / 4 + 1 + 7) / 8);
+        g[0] = v.grid0;
         g[1] = (uint32_t) t;
         g[2] = 1;
     }
-    qa(CS_QM, (uint32_t) p, MAXT);
-    qa(CS_MC, (uint32_t) p, 1);
-    qa(CS_MC + 256, (uint32_t) p, 2);
+    qa(CS_QM, strata_metal::POS_MERGE, 1);
+    qa(CS_MC, strata_metal::POS_QSA, 1);
+    qa(CS_MC + 256, strata_metal::POS_QSA, 2);
     gr_p_ = p;
     gr_T_ = Tn;
     for (int t = 0; t < 3; ++t) gr_W_[t] = t < Tn ? W[t] : 0;
@@ -4933,8 +4949,8 @@ bool Window::gr_accept(GrAcc& acc, std::string& err) {
     for (int k = 0; k < 4; ++k) w[k] = ring_word(gring_, gr_round_, k);
     wm = ring_word(gring_, gr_round_, 9);
     for (int k = 0; k < 4; ++k)
-        if (!ring_has(w[k], gr_round_)) { err = "metal chain: a round's ring words are not its own after its publish event"; return false; }
-    if (!ring_has(wm, gr_round_)) { err = "metal chain: a round's ring words are not its own after its publish event"; return false; }
+        if (!ring_has(w[k], gr_round_, gr_gen_)) { err = "metal chain: a round's ring words are not its own after its publish event"; return false; }
+    if (!ring_has(wm, gr_round_, gr_gen_)) { err = "metal chain: a round's ring words are not its own after its publish event"; return false; }
     const int a = (int) (uint32_t) w[0];
     for (int t = 0; t < 3; ++t) gr_out_[t] = (int32_t) (uint32_t) w[1 + t];
     const uint32_t nf = (uint32_t) wm;
@@ -4966,7 +4982,7 @@ bool Window::gr_next(float min_p, int cap, GrNext& nx, std::string& err) {
     const double t0 = now_ms();
     if (gr_pubs_ == 3 && !gr_publish(gr_round_, 2, err)) return false;
     const uint64_t v0 = ring_word(gring_, gr_round_, 4), v1 = ring_word(gring_, gr_round_, 5);
-    if (!ring_has(v0, gr_round_) || !ring_has(v1, gr_round_)) { err = "metal chain: draft 0's ring words are not its round's"; return false; }
+    if (!ring_has(v0, gr_round_, gr_gen_) || !ring_has(v1, gr_round_, gr_gen_)) { err = "metal chain: draft 0's ring words are not its round's"; return false; }
     nx.d[0] = (int32_t) (uint32_t) v0;
     const uint32_t b0 = (uint32_t) v1;
     std::memcpy(&nx.pr[0], &b0, 4);
@@ -4987,7 +5003,7 @@ bool Window::gr_next(float min_p, int cap, GrNext& nx, std::string& err) {
         if (cap >= 3) {
             if (gr_pubs_ == 3 && !gr_publish(gr_round_, 3, err)) return false;
             const uint64_t u0 = ring_word(gring_, gr_round_, 6), u1 = ring_word(gring_, gr_round_, 7);
-            if (!ring_has(u0, gr_round_) || !ring_has(u1, gr_round_)) { err = "metal chain: draft 1's ring words are not its round's"; return false; }
+            if (!ring_has(u0, gr_round_, gr_gen_) || !ring_has(u1, gr_round_, gr_gen_)) { err = "metal chain: draft 1's ring words are not its round's"; return false; }
             nx.d[1] = (int32_t) (uint32_t) u0;
             const uint32_t b1 = (uint32_t) u1;
             std::memcpy(&nx.pr[1], &b1, 4);

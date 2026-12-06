@@ -39,13 +39,14 @@ constant uint CS_MS = 2304;    // draft 1 (cell p + a + 1), CS_MS + 256: its mer
 constant uint CS_GDN = 2816;   // the fold's GdnArgs
 constant uint CS_ST = 3072;    // the state words below (uint index from CS_ST)
 constant uint ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_MAXC = 32, ST_EPS = 33,
-              ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39;
+              ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39, ST_GEN = 40;
 constant uint RING_WORDS = 16;   // per round slot (round & 3): 0 a, 1..3 outputs, 4/5 draft 0 token/prob, 6/7 draft 1, 8 next p,
                                  // 9 the non-finite row mask of the verify window's logits
 // the host's per-round inputs (window.cpp GrLim; 256 bytes a slot, slot = round & 3).  rem_free / rem_hold: the host's
 // max_new - produced and min(max_new, hold_n) - produced, clamped to +-2^30 (only compared with counts <= 3);
 // hold_id: the hold token when it fits 31 bits, else 0xffffffff (no output can equal it, as no int64 compare would)
-struct GrLim { uint bound, hold; int rem_free, rem_hold; uint hold_id, n_eos; int nan_row; uint nan_all; };
+// gen: the host's generation of the chain (a new request or a slot change adds one); every ring word carries it with the round
+struct GrLim { uint bound, hold; int rem_free, rem_hold; uint hold_id, n_eos; int nan_row; uint nan_all; uint gen; };
 
 static inline device uint* stw(device uchar* ctl) { return (device uint*) (ctl + CS_ST); }
 constant uint LIM_SLOT = 256;    // glim_'s slot stride (bytes): a slot per round & 3
@@ -61,8 +62,10 @@ static inline void put_qa(device uchar* ctl, uint off, uint pos, uint n) {
     q->n_tok = n;
     q->eps = as_type<float>(st[ST_EPS]);
 }
-static inline void ring_put(device ulong* ring, uint round, uint k, uint v) {
-    ring[(round & 3u) * RING_WORDS + k] = (ulong(round + 1u) << 32) | ulong(v);
+// a ring word: the round's tag (round + 1, low 24 bits) and the chain's generation (low 8 bits) above the value (window.cpp ring_check)
+static inline void ring_put(device ulong* ring, device const uint* st, uint round, uint k, uint v) {
+    const uint tag = (((round + 1u) & 0xFFFFFFu) << 8) | (st[ST_GEN] & 0xFFu);
+    ring[(round & 3u) * RING_WORDS + k] = (ulong(tag) << 32) | ulong(v);
 }
 // a token id that indexes a table: [0, n_vocab) or 0
 static inline uint tok_ok(device const uint* st, int y) { return (y >= 0 && uint(y) < st[ST_NV]) ? uint(y) : 0u; }
@@ -78,6 +81,7 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
     const uint T = aa.T;
     const uint p = st[ST_P], round = st[ST_ROUND];
     device const GrLim& L = lim_of(lims, round);
+    st[ST_GEN] = L.gen;   // (the round's ring words carry it: chain_accept runs first in a round)
     int out[3] = {0, 0, 0};
     uint mask = 0;
     for (uint t = 0; t < T && t < 3u; ++t) {
@@ -117,9 +121,9 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
     g->commit = 0x100u | (a + 1u);
     g->eps = as_type<float>(st[ST_EPS]);
     g->plane = 0u;
-    for (uint t = 0; t < 3u; ++t) ring_put(ring, round, 1u + t, uint(out[t]));
-    ring_put(ring, round, 9u, mask);
-    ring_put(ring, round, 0u, a);
+    for (uint t = 0; t < 3u; ++t) ring_put(ring, st, round, 1u + t, uint(out[t]));
+    ring_put(ring, st, round, 9u, mask);
+    ring_put(ring, st, round, 0u, a);
 }
 
 struct IdsArgs { uint bud, span; };
@@ -173,8 +177,8 @@ kernel void chain_mark(device uchar* ctl [[buffer(0)]], device const int* dout [
     if (tid != 0) return;
     device const uint* st = stw(ctl);
     const uint round = st[ST_ROUND];
-    ring_put(ring, round, 4u + 2u * ma.j, tok_ok(st, dout[ma.j]));
-    ring_put(ring, round, 5u + 2u * ma.j, as_type<uint>(dprob[ma.j]));
+    ring_put(ring, st, round, 4u + 2u * ma.j, tok_ok(st, dout[ma.j]));
+    ring_put(ring, st, round, 5u + 2u * ma.j, as_type<uint>(dprob[ma.j]));
 }
 
 // one thread: the next round's inputs - every window size's, the host picks the size
@@ -199,7 +203,7 @@ kernel void chain_next(device uchar* ctl [[buffer(0)]], device const int* dout [
     st[ST_P] = p;
     st[ST_NEXTP] = p;
     st[ST_ROUND] = round + 1u;
-    ring_put(ring, round, 8u, p);
+    ring_put(ring, st, round, 8u, p);
 }
 
 struct IotaArgs { uint bud, rows; };

@@ -15,6 +15,7 @@
 // Exit status 0 when everything matches.
 #include "mtl_rt.h"
 #include "engine/pos_slots.h"
+#include "engine/chain_ring.h"
 #include "strata/core/serve_stop_bound.hpp"
 
 #include <algorithm>
@@ -32,9 +33,10 @@ namespace {
 // chain.metal / window.cpp layout
 constexpr size_t CS_QA = 0, CS_QM = 768, CS_GRID = 1024, CS_MC = 1280, CS_MA = 1792, CS_MS = 2304, CS_GDN = 2816, CS_ST = 3072, CS_BYTES = 4096;
 enum : int { ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_MAXC = 32, ST_EPS = 33, ST_HK = 34, ST_HV = 35,
-             ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39 };
+             ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39, ST_GEN = 40 };
 constexpr int RING_WORDS = 16, MAXT = 8;
-struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; };
+struct GrLimDev { uint32_t bound, hold; int32_t rem_free, rem_hold; uint32_t hold_id, n_eos; int32_t nan_row; uint32_t nan_all; uint32_t gen; };
+
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 struct GdnArgs { uint32_t h_k, h_v, channels, commit; float eps; uint32_t plane; };
 int32_t clamp30(int64_t v) { return (int32_t) std::clamp<int64_t>(v, -(int64_t(1) << 30), int64_t(1) << 30); }
@@ -130,7 +132,12 @@ int main() {
             if (e >= 0 && e <= (int64_t) INT32_MAX) Ed.push_back((uint32_t) e);
         if (!Ed.empty()) std::memcpy(eos.ptr, Ed.data(), 4 * Ed.size());
         std::memset(lims.ptr, 0xAB, 4 * 256);
-        *(GrLimDev*) (lims.as<uint8_t>() + (size_t) (round & 3) * 256) = lim_of(bound, produced, max_new, hold_n, hold_id, (uint32_t) Ed.size());
+        const uint32_t gen = (uint32_t) U(0, 1000);
+        {
+            GrLimDev L = lim_of(bound, produced, max_new, hold_n, hold_id, (uint32_t) Ed.size());
+            L.gen = gen;
+            *(GrLimDev*) (lims.as<uint8_t>() + (size_t) (round & 3) * 256) = L;
+        }
         std::memset(ring.ptr, 0, 8 * 4 * RING_WORDS);
         mtl::Dispatch d;
         d.p = &p_acc;
@@ -163,10 +170,14 @@ int main() {
         const GdnArgs* g = (const GdnArgs*) (ctl.as<uint8_t>() + CS_GDN);
         check(g->commit == (0x100u | (uint32_t) (a + 1)) && g->h_k == 16 && g->h_v == 32 && g->channels == 8192 && g->plane == 0, "chain_accept: the fold's GdnArgs", k);
         const uint64_t* rw = (const uint64_t*) ring.ptr + (size_t) (round & 3) * RING_WORDS;
-        const uint32_t tag = (uint32_t) (round + 1);
-        check(rw[0] == ((uint64_t) tag << 32 | (uint32_t) a), "chain_accept: ring a", k);
-        for (int t = 0; t < 3; ++t) check(rw[1 + t] == ((uint64_t) tag << 32 | (uint32_t) og[t]), "chain_accept: ring outputs (raw)", k);
-        check(rw[9] == ((uint64_t) tag << 32 | nfm), "chain_accept: ring non-finite mask", k);
+        const uint64_t tag = strata_metal::ring_tag(round, gen);
+        check(rw[0] == (tag | (uint32_t) a), "chain_accept: ring a", k);
+        for (int t = 0; t < 3; ++t) check(rw[1 + t] == (tag | (uint32_t) og[t]), "chain_accept: ring outputs (raw)", k);
+        check(rw[9] == (tag | nfm), "chain_accept: ring non-finite mask", k);
+        check(st[ST_GEN] == gen, "chain_accept: the round's generation", k);
+        // the host's check (window.cpp ring_has): this round and generation pass; the generation before, or the round 4 back, do not
+        check(strata_metal::ring_check(rw[0], round, gen) == 0 && strata_metal::ring_check(rw[0], round, gen - 1) == 2 &&
+                  strata_metal::ring_check(rw[0], round + 4, gen) == 1, "ring_check: round / generation", k);
         ++n_acc;
     }
     std::printf("chain_accept: %d random windows\n", n_acc);
@@ -231,7 +242,8 @@ int main() {
             st[ST_MAXC] = 1 << 21; st[ST_MAXT] = MAXT; st[ST_NV] = NV;
             const float eps = 1e-6f;
             std::memcpy(&st[ST_EPS], &eps, 4);
-            st[ST_P] = (uint32_t) p; st[ST_A] = (uint32_t) a; st[ST_ROUND] = (uint32_t) round;
+            const uint32_t gen = (uint32_t) U(0, 1000);   // (chain_accept wrote the round's generation)
+            st[ST_P] = (uint32_t) p; st[ST_A] = (uint32_t) a; st[ST_ROUND] = (uint32_t) round; st[ST_GEN] = gen;
             st[ST_TOKA] = (uint32_t) U(0, NV - 1);
             std::fill(ids.as<int32_t>(), ids.as<int32_t>() + 2 * BUD, -7);
             for (uint32_t i = 0; i < MAXT * RN; ++i) src.as<float>()[i] = (float) U(-1000, 1000);
@@ -265,7 +277,7 @@ int main() {
             check(std::memcmp(dst.ptr, src.as<float>() + (size_t) a * RN, 4 * RN) == 0, "chain_rowcopy", k);
             auto ok_id = [&](int32_t y) { return y >= 0 && (uint32_t) y < NV ? (uint32_t) y : 0u; };
             const uint64_t* rw = (const uint64_t*) ring.ptr + (size_t) (round & 3) * RING_WORDS;
-            const uint64_t tag = (uint64_t) (uint32_t) (round + 1) << 32;
+            const uint64_t tag = strata_metal::ring_tag(round, gen);
             uint32_t pb0, pb1;
             std::memcpy(&pb0, dprob.as<float>(), 4);
             std::memcpy(&pb1, dprob.as<float>() + 1, 4);

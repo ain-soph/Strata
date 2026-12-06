@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -308,9 +309,12 @@ std::string libcache_dir() {
         if (e && std::string(e) == "0") return std::string();
         std::string p = e && *e ? std::string(e) : (std::getenv("HOME") ? std::string(std::getenv("HOME")) + "/Library/Caches/strata-metallib" : std::string());
         if (p.empty()) return p;
-        ::mkdir(p.c_str(), 0755);
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
         struct stat st {};
-        return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? p : std::string();
+        const bool ok = ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        std::fprintf(stderr, "mtl: library cache %s%s\n", ok ? "in " : "off: cannot make ", p.c_str());
+        return ok ? p : std::string();
     }();
     return d;
 }

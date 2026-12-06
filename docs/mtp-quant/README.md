@@ -5,8 +5,10 @@
 > downs, in a small library that `Window::mtp_load` compiles (about 100 ms) only for a head whose experts the window's own
 > library cannot run. Before, a Q4_0 head stopped the engine (`mtl: no function moe_gu_2_32_1_4`). BF16 experts are no
 > longer turned into Q8_0 at load. `tools/mtp_pack.py` makes heads in llama.cpp's formats (through libggml) and from
-> another head's experts (`--experts-from`, e.g. unsloth's). `terminal/data/draft_vocab_v68k.bin`: a 67,710-token draft
-> head subset (opt in with `STRATA_METAL_DRAFT_VOCAB`).
+> another head's experts (`--experts-from`, e.g. unsloth's). Two draft head subsets (opt in with `STRATA_METAL_DRAFT_VOCAB`):
+> `terminal/data/draft_vocab_u115k.bin` (115,124 tokens: the shipped 106K subset `draft_vocab.bin` together with the 40K
+> corpus subset below; Flash-Next's choice, as it keeps the shipped subset's 99.2% coverage of general Chinese text) and
+> `terminal/data/draft_vocab_v68k.bin` (67,710 tokens; fastest in the sweep, but 94.5% on that text; kept as an alternative).
 
 ## Parity of the new kernels
 

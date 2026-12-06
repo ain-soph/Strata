@@ -6,7 +6,7 @@
 // window's history parity, RoPE table and pending fold.  No head: the last prompt token runs as a decode window.
 //
 // The 8-row-window prompt path stays as the fallback: STRATA_METAL_PROMPT=window, and prompts shorter than
-// STRATA_METAL_PROMPT_MIN rows (default 16).  STRATA_METAL_PROMPT_CHUNK = C (default 2048).  The kernel variants
+// STRATA_METAL_PROMPT_MIN rows (default 32).  STRATA_METAL_PROMPT_CHUNK = C (default 2048).  The kernel variants
 // follow prompt_chain's defaults: matrix-unit register operands where the GPU has the M5's right-input layout
 // (COOP_K4, function constant 7), else the older expert and attention kernels (the M4).
 

@@ -14391,12 +14391,13 @@ int main(int argc, char** argv) {
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
 #if defined(STRATA_GPU_METAL)
         // (ttft-opt) Metal: the prompt chain (a fixed ~70 ms on M5 Ultra, Qwen4 / ~110 ms Flash-Next, + ~0.5 ms a token) beats the
-        // verify windows (~2.4 / 3.5 ms a token) from ~22 / 28 new tokens on, not from 64: a part of more than 24 tokens takes the
-        // batched path (ttft-20261205 stage 1: Qwen4 48 tokens 149 -> 102 ms, 67 tokens 190 -> 112 ms).  STRATA_METAL_SHORT_READ=N
-        // sets it (64 = the class default before); --short-read N still wins.
+        // verify windows (~2.4 / 3.5 ms a token) from ~22 / 28 new tokens on (ttft-20261205 stage 1: Qwen4 48 tokens 149 -> 102 ms,
+        // 67 tokens 190 -> 112 ms).  STRATA_METAL_SHORT_READ=N sets it (24 = that crossover); --short-read N still wins.
+        // The default stays the class default (64, the outputs unchanged): through the chain, the 25-64 token reads' first logits
+        // against FP32 had a lower KL but top-1 82.5% vs the windows' 84.5% (Qwen4, 200 samples; not significant, flips 7 vs 11),
+        // and a default may not lower top-1 (runs/ttft-20261205/REPORT.md section 3 in the llm-serving tree).
         if (!o.short_read_set) {
-            const char* e = std::getenv("STRATA_METAL_SHORT_READ");
-            o.short_read = e ? std::max(0LL, std::atoll(e)) : std::min<int64_t>(o.short_read, 24);
+            if (const char* e = std::getenv("STRATA_METAL_SHORT_READ")) o.short_read = std::max(0LL, std::atoll(e));
         }
 #endif
         std::vector<ConvCheckpoint> checks;

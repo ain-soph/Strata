@@ -4924,8 +4924,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
     // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
     const bool windows = windows_env || g_window->looped();
-    // (ttft-opt) 16 (was 32): what reaches here past --short-read (24 on Metal) is cheaper through the prompt chain
-    static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 16;
+    // 32 by default; with STRATA_METAL_SHORT_READ=24 (the ttft-opt crossover), STRATA_METAL_PROMPT_MIN=16 sends the 17-31 row
+    // reads that get here through the prompt chain too.  The default stays with --short-read's (generate.cpp).
+    static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows)
         return g_window->prompt(tokens, n, pos0, on_chunk, err, hint_tokens, hint_n);
     if (!windows && g_window->streaming()) {

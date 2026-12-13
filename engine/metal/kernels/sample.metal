@@ -129,28 +129,57 @@ static inline float philox_u(ulong seed, ulong ctr) {
     return float(c0 >> 8) * (1.0f / 16777216.0f);
 }
 
+// The GPU-driven decode rounds' forms (window.cpp encode_sampler; every other caller defines neither constant and gets the kernels
+// as before):
+//   SAMP_NF (function constant 41): each row's #879 fact - samp_part tests every RAW logit of its part (before the bias: a bias that
+//     pushes a finite value to -inf is not a non-finite row) with Verifier's metal_scan_rows bit test (exponent all ones: NaN,
+//     +inf, -inf) and writes a flag per (row, part); samp_pick ORs a row's parts into nf_out[row].  The sampler answers a row with
+//     no finite candidate with token 0, so the pick cannot carry the fact.
+//   SAMP_CNT (function constant 42): the penalty count c of token v in row `row` from a count table instead of the scan over the
+//     row's history: c = cnt[v] (the occurrences in the round's base window, the last pen_n tokens before the window) + the row's
+//     additions - its removals (pen_rows#cnt: at most MAXT each, -1 padded; window.cpp gr "penalties").  The same integer as the
+//     scan's, so every float operation after it is the scan's.
+constant bool SAMP_NF [[function_constant(41)]];
+constant bool SAMP_NF_ = is_function_constant_defined(SAMP_NF) && SAMP_NF;
+constant bool SAMP_CNT [[function_constant(42)]];
+constant bool SAMP_CNT_ = is_function_constant_defined(SAMP_CNT) && SAMP_CNT;
+constant uint SAMP_DL = 8;   // SAMP_CNT: a row's additions / removals (MAXT each): delta[row * 2 * SAMP_DL + 0 ..) adds, + SAMP_DL removals
+
 kernel void samp_part(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]], device const int* hist [[buffer(2)]],
                       device float* cv [[buffer(3)]], device int* ci [[buffer(4)]], constant SampArgs& a [[buffer(5)]],
+                      device uint* nfp [[buffer(6), function_constant(SAMP_NF_)]],
+                      device const ushort* cntt [[buffer(7), function_constant(SAMP_CNT_)]],
+                      device const int* delta [[buffer(8), function_constant(SAMP_CNT_)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sv[4096];
     threadgroup float rv[8];
     threadgroup int ri[8];
+    threadgroup uint sb[8];
     const uint row = tg.y, part = tg.x;
     const uint per = (a.n_vocab + a.parts - 1) / a.parts;
     const uint b0 = part * per, b1 = min(b0 + per, a.n_vocab);
     const uint cnt = b1 > b0 ? b1 - b0 : 0;
     device const float* l = logits + row * a.n_vocab;
     device const int* h = hist + row * a.hist_len + (a.hist_len - a.pen_n);   // the penalty window is the row's last pen_n tokens
+    uint bad = 0;
     for (uint i = tid; i < 4096; i += 256) {
         float s = -INFINITY;
         if (i < cnt) {
             const uint v = b0 + i;
             s = l[v];
+            if (SAMP_NF_) bad |= uint((as_type<uint>(s) & 0x7f800000u) == 0x7f800000u);
             if (a.flags & SF_BIAS) s += bias[v];
             if (a.flags & SF_PEN) {
                 int c = 0;
-                for (uint j = 0; j < a.pen_n; ++j) c += (h[j] == int(v)) ? 1 : 0;
+                if (SAMP_CNT_) {
+                    device const int* dl = delta + row * 2u * SAMP_DL;
+                    c = int(cntt[v]);
+                    for (uint j = 0; j < SAMP_DL; ++j) c += (dl[j] == int(v)) ? 1 : 0;
+                    for (uint j = 0; j < SAMP_DL; ++j) c -= (dl[SAMP_DL + j] == int(v)) ? 1 : 0;
+                } else {
+                    for (uint j = 0; j < a.pen_n; ++j) c += (h[j] == int(v)) ? 1 : 0;
+                }
                 if (c > 0) {
                     if (s <= 0.0f) s *= a.rep; else s /= a.rep;
                     s -= float(c) * a.freq + a.pres;
@@ -160,7 +189,16 @@ kernel void samp_part(device const float* logits [[buffer(0)]], device const flo
         }
         sv[i] = s;
     }
+    if (SAMP_NF_) {
+        bad = simd_or(bad);
+        if (lane == 0) sb[sg] = bad;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (SAMP_NF_ && tid == 0) {
+        uint b = 0;
+        for (int k = 0; k < 8; ++k) b |= sb[k];
+        nfp[row * a.parts + part] = b;
+    }
     device float* ov = cv + (row * a.parts + part) * a.k;
     device int* oi = ci + (row * a.parts + part) * a.k;
     for (uint r = 0; r < a.k; ++r) {
@@ -181,9 +219,17 @@ kernel void samp_part(device const float* logits [[buffer(0)]], device const flo
 }
 
 kernel void samp_pick(device const float* cv [[buffer(0)]], device const int* ci [[buffer(1)]], device int* out [[buffer(2)]],
-                      constant SampArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                      constant SampArgs& a [[buffer(3)]],
+                      device const uint* nfp [[buffer(4), function_constant(SAMP_NF_)]],
+                      device uint* nf_out [[buffer(5), function_constant(SAMP_NF_)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
                       ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]]) {
+    if (SAMP_NF_ && tid == 0) {   // (the parts' flags of this row: samp_part ran before, in its own dispatch)
+        uint b = 0;
+        for (uint k = 0; k < a.parts; ++k) b |= nfp[tg.x * a.parts + k];
+        nf_out[tg.x] = b;
+    }
     threadgroup float cvs[4096];
     threadgroup float rv[8];
     threadgroup int ri[8];

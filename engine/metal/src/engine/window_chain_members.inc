@@ -18,8 +18,13 @@ public:
     // t - 1 (the GPU's).  k4: the round's draft steps stop at the first draft below k4_min_p (the next window's rule is min-p alone)
     struct GrWin { int T = 1; int32_t W[MAXT] = {}; uint32_t mask = 0; bool k4 = false; float k4_min_p = 0.0f; };
     struct GrAcc { int64_t round = 0, p = 0; int a = 0, T = 0; int32_t W[MAXT] = {}, out[MAXT] = {}; uint32_t nf = 0; };
+    // a sampled, penalised or biased head (P2): the request's sampling as Verifier::run hands it to the host windows (sp.logit_bias:
+    // the verifier's device array; sp.counter is the round's position, written on the GPU), and the penalty tail - what the session
+    // consumed since the request's penalty window began (generate.cpp consumed[pen_gen0 ..], before W[0]) - with h its rows' length
+    // (min(penalty_last_n, 4096); 0 = no penalties)
+    struct GrSamp { const strata::kernels::SamplerParams* sp = nullptr; const int32_t* tail = nullptr; int64_t n_tail = 0; int h = 0; };
     bool gr_able(std::string& why);
-    bool gr_begin(const GrWin& w, int64_t p, int ns, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err);
+    bool gr_begin(const GrWin& w, int64_t p, int ns, const GrLimits& lim, const int64_t* eos, int n_eos, const GrSamp& gs, std::string& err);
     bool gr_accept(GrAcc& acc, std::string& err);
     bool gr_go(bool drop, bool* dropped, std::string& err);
     bool gr_draft(int j, int32_t* tok, float* prob, std::string& err);
@@ -37,6 +42,13 @@ private:
     std::string gr_err_;
     int gr_neos_ = 0;               // the end tokens in geos_
     mtl::Buffer gctl_, gring_, gchR_, glim_, geos_, gnf_, glp_;
+    // the sampled head (P2): gsa_ the sampler block (SampArgs, the penalty tail's length and PenArgs; msl/chain.metal SA_*), gsb_ the
+    // request's logit bias, gpr_ the penalty tail's ring, ghs_ the rows' penalty histories (or their count-table differences), gcnt_
+    // the count table (u16 a token); gr_hm_ the head mode of the chain's rounds (EncMode::samp)
+    mtl::Buffer gsa_, gsb_, gpr_, ghs_, gcnt_;
+    int gr_hm_ = 0;
+    int gr_pencnt_min_ = 64;   // a penalised head takes the count table when its rows are at least this long (D3: at h = 64 the scan costs 0.34-0.64 % of a round's GPU time more; samp_pen_bench 12-06)
+    bool gr_samp_begin(const GrSamp& gs, std::string& err);
     // gdg_: indirect grids the round's own kernels set (chain_gate: the fold's, zero when the host drops the round; chain_dgate, K4: each
     // later draft step's dispatches', zero when an earlier draft is below the round's min-p); gdgt_: the grids as encoded (templates).
     // Slot 0 is the fold's (every gdn_step of the fold has the same grid); draft step j's dispatches have a range of gr_dg_[j] (chain_dg.h:

@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+namespace strata::kernels { struct SamplerParams; }
+
 namespace strata::metal_engine {
 constexpr int kChainMaxT = 8;   // window rows (the window's MAXT); draft steps up to kChainMaxT - 1
 // the request's bound (serve_stop_bound / serve_hold_remaining) in the host's 64-bit terms
@@ -19,11 +21,16 @@ struct ChainLim { bool bound = false; int64_t produced = 0, max_new = 0, hold_n 
 // STRATA_METAL_CHAIN_K4=0)
 struct ChainWin { int T = 1; int32_t W[kChainMaxT] = {}; uint32_t mask = 0; bool k4 = false; float k4_min_p = 0.0f; };
 struct ChainAcc { int64_t round = 0, p = 0; int T = 0, a = 0; int32_t W[kChainMaxT] = {}, out[kChainMaxT] = {}; uint32_t nf = 0; };
+// a sampled, penalised or biased head (P2): sp = Verifier::chain_sampling() (null = the argmax; its counter is not used: a round's is
+// its first position, written on the GPU); pen_tail[0..n_tail) the penalty window's tokens before the first round's W[0]
+// (generate.cpp consumed[pen_gen0 ..]), pen_h its rows' length (min(penalty_last_n, 4096); 0 = none).  Read at chain_begin only.
+struct ChainSamp { const strata::kernels::SamplerParams* sp = nullptr; const int32_t* pen_tail = nullptr; int64_t n_tail = 0; int pen_h = 0; };
 bool chain_able(std::string& why);
 // the round lists of every window size built now (at load); draft_steps = the request loop's S_mtp - 1
 void chain_prewarm(int draft_steps);
 // the first round: every row the host's
-bool chain_begin(const ChainWin& w, int64_t p, int draft_steps, const ChainLim& lim, const int64_t* eos, int n_eos, std::string& err);
+bool chain_begin(const ChainWin& w, int64_t p, int draft_steps, const ChainLim& lim, const int64_t* eos, int n_eos, const ChainSamp& sp,
+                 std::string& err);
 bool chain_accept(ChainAcc& acc, std::string& err);   // the round's outputs (its first publish)
 // the round's go or drop (once a round, after chain_accept; *dropped: what happened - a one-row round without the end-of-round fold
 // cannot be dropped).  Dropped: nothing of the round is kept, and the chain ends next (chain_end).

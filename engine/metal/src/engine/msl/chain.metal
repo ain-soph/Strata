@@ -18,6 +18,9 @@
 //                    that came before it took the round's outputs) and the fold's grid (zero when dropped)
 //   chain_undo       one QSA layer's indexer tail: the rows the round does not keep put back, last row first (Window::commit)
 //   chain_ple_hist   the PLE history: the kept rows' normalized values shifted in (Window::commit)
+//   pen_rows         (P2, a sampled head) the round's Philox counter and its rows' penalty histories (or count-table differences)
+//                    from the penalty tail ring and the window's rows, after chain_win
+//   pen_ring_update  (P2, a penalised head) behind the go: the kept rows join the tail ring (and the count table)
 //
 // ctl layout (bytes; the constant-bound argument structs on 256-byte slots): the CS_ / ST_ values below, = window.cpp's and
 // runs/chain-ext-20261205/p1/INTERFACES.md.  The host never writes ctl while a round is in flight (gr_begin writes it with nothing
@@ -306,4 +309,75 @@ kernel void chain_lpcopy(device uchar* ctl [[buffer(0)]], device const float* lm
     if (gid >= na.n) return;
     device const uint* st = stw(ctl);
     dst[(ulong) (st[ST_ROUND] & 3u) * na.n + gid] = lm[gid];
+}
+
+// ---- a sampled head's per-round inputs (P2; window.cpp encode_sampler / gr "penalties").  `sa` is the chain's sampler block (gsa_):
+// sample.metal's SampArgs at byte 0 (the request's constants, written by gr_begin), its Philox counter written here a round, and at
+// SA_NT the penalty tail's length n: how many tokens the session has consumed since the request's penalty window began (generate.cpp
+// consumed[pen_gen0 ..]).  The tail's last tokens are in `ring` (pen_ring, a power-of-two ring of > 4096 + MAXT ids, slot = index &
+// mask), written by gr_begin from the host's tail and by pen_ring_update after every round, in the host's consumed.push_back order.
+constant uint SA_CTR = 60;     // SampArgs ctr_lo / ctr_hi (sample.metal: 7 uints, 6 floats, seed_lo, seed_hi, ctr_lo, ctr_hi)
+constant uint SA_NT = 128;     // the tail's length
+constant uint PEN_DL = 8;      // pen_rows#cnt: a row's additions / removals (sample.metal SAMP_DL)
+struct PenArgs { uint T, h, mask, cnt; };
+
+// grid (ceil(h / 256), T) x 256 (h = 0: (1, 1), the counter alone; cnt: (1, T)).  The round's counter: row t of a window at p
+// draws Philox(seed, p + t) (Verifier::run's sp.counter = pos0).  Then row t's penalty history - sampler.hpp penalty_rows: the last
+// h tokens of tail ++ W[0..t], most recent last, -1 in the unused front slots - into rows[t * h ..]; or, with the count table
+// (pa.cnt), row t's difference from the round's base window (the tail's last h tokens, which the table counts): the tokens W[k]
+// that enter it (k in [max(0, t + 1 - h), t]) and the tail tokens that leave it (indices [max(0, n - h), min(n, n + t + 1 - h))),
+// -1 padded, at rows[t * 2 PEN_DL ..] (adds) and + PEN_DL (removals)
+kernel void pen_rows(device uchar* ctl [[buffer(0)]], device uchar* sa [[buffer(1)]], device const int* ring [[buffer(2)]],
+                     device int* rows [[buffer(3)]], constant PenArgs& pa [[buffer(4)]],
+                     uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    device const uint* st = stw(ctl);
+    if (tg.x == 0 && tg.y == 0 && tid == 0) {
+        *(device uint*) (sa + SA_CTR) = st[ST_P];
+        *(device uint*) (sa + SA_CTR + 4) = 0u;
+    }
+    if (pa.h == 0u) return;
+    const uint t = tg.y;
+    const long n = long(*(device const uint*) (sa + SA_NT)), h = long(pa.h);
+    if (pa.cnt != 0u) {
+        if (tg.x != 0 || tid != 0) return;
+        device int* d = rows + t * 2u * PEN_DL;
+        uint na = 0, nr = 0;
+        for (long k = max(0L, long(t) + 1 - h); k <= long(t); ++k) d[na++] = int(st[ST_W + uint(k)]);
+        for (; na < PEN_DL; ++na) d[na] = -1;
+        for (long q = max(0L, n - h); q < min(n, n + long(t) + 1 - h); ++q) d[PEN_DL + nr++] = ring[uint(q) & pa.mask];
+        for (; nr < PEN_DL; ++nr) d[PEN_DL + nr] = -1;
+        return;
+    }
+    const uint j = tg.x * 256u + uint(tid);
+    if (j >= pa.h) return;
+    const long i = n + long(t) + 1 - h + long(j);   // the index into tail ++ W of row t's slot j
+    int v = -1;
+    if (i >= 0) v = i < n ? ring[uint(i) & pa.mask] : int(st[ST_W + uint(i - n)]);
+    rows[t * pa.h + j] = v;
+}
+
+// one thread, behind the host's go (after chain_gate): the kept rows' tokens W[0..keep) join the tail (generate.cpp:
+// consumed.push_back(W[i]), i = 0..a; keep = a + 1, or 0 when the host dropped the round and pushes nothing); with the count table,
+// each one entering the base window and the one leaving it (index n - h, read before its slot can be reused: h < the ring's size)
+// counted
+kernel void pen_ring_update(device uchar* ctl [[buffer(0)]], device uchar* sa [[buffer(1)]], device int* ring [[buffer(2)]],
+                            device ushort* cntt [[buffer(3)]], constant PenArgs& pa [[buffer(4)]], ushort tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0) return;
+    device const uint* st = stw(ctl);
+    device uint* np = (device uint*) (sa + SA_NT);
+    const uint keep = min(st[ST_KEEP], MAXT), nv = st[ST_NV];
+    uint n = *np;
+    for (uint i = 0; i < keep; ++i) {
+        const uint tok = st[ST_W + i];
+        if (pa.cnt != 0u) {
+            if (n >= pa.h) {
+                const int old = ring[(n - pa.h) & pa.mask];
+                if (old >= 0 && uint(old) < nv) cntt[old] -= ushort(1);
+            }
+            if (tok < nv) cntt[tok] += ushort(1);
+        }
+        ring[n & pa.mask] = int(tok);
+        ++n;
+    }
+    *np = n;
 }

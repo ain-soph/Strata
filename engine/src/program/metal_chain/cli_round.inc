@@ -12,8 +12,10 @@
                         strata::metal_engine::chain_end(e2);
                         std::fprintf(stderr, "strata generate: %s\n", e.c_str());
                     };
+                    strata::metal_engine::ChainSamp csp;
+                    csp.sp = ver.chain_sampling();   // (the CLI's sampling has no penalties)
                     if (!strata::metal_engine::chain_begin(pk.w, p, S_mtp - 1, strata::metal_engine::ChainLim{}, o.eos_ids.data(),
-                                                           (int) o.eos_ids.size(), err)) {
+                                                           (int) o.eos_ids.size(), csp, err)) {
                         chain_err(err);
                         return 1;
                     }

@@ -53,6 +53,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <cstring>
 #include <cctype>
 #include <cerrno>
+#include <climits>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -422,7 +424,9 @@ private:
     void ple_cpu(int T);
     // how a window is encoded: Window::run's way (the default), or a GPU-driven round's (the PLE projections after layer 0, behind
     // a wait the caller puts at the index pushed to `waits`); everything else is the same encoding
-    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; };
+    // samp (a GPU-driven round's head, gr_hm_): 0 the argmax, 1 the sampler, 2 the sampler with penalties (the history rows), 3 the
+    // sampler with penalties from the count table
+    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; int samp = 0; };
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m);
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) { encode_window(ds, Tn, pos0, head, EncMode()); }
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
@@ -468,6 +472,21 @@ private:
     mtl::Buffer sbias_, shist_, scv_, sci_;
     size_t shist_cap_ = 0, sbias_cap_ = 0;
     uint64_t samp_windows_ = 0;
+    // sample.metal's two dispatches (samp_part + samp_pick) over lm_ rows [row0, row0 + n), the tokens to tokout_[row0 ..]: sample_run's
+    // encoding and a GPU-driven round's, one function.  `args` is the SampArgs (inline, or a buffer the round's pen_rows writes the
+    // counter into); bias / hist the buffers samp_part reads; nf: the #879 row flags (SAMP_NF: per part into nfp, ORed per row into
+    // nfp at nf_out); cnt: the penalty counts from the count table cntt and the rows' differences `delta` (SAMP_CNT)
+    struct SampEnc {
+        mtl::Arg args;
+        const mtl::Buffer* bias = nullptr;
+        const mtl::Buffer* hist = nullptr;
+        const mtl::Buffer* nfp = nullptr;
+        size_t nf_out = 0;
+        const mtl::Buffer* cntt = nullptr;
+        const mtl::Buffer* delta = nullptr;
+    };
+    void samp_scratch();
+    void encode_sampler(std::vector<mtl::Dispatch>& ds, int row0, int n, const SampEnc& se);
     std::map<std::string, mtl::Pipeline> pcache_;
     bool nb_ = false;
     // ---- the looped recurrent core (loop.inc, --loop-adapter)
@@ -3861,6 +3880,45 @@ bool Window::copy_logits(int t, float* host) const {
     return true;
 }
 
+namespace {
+constexpr uint32_t SAMP_PARTS = 64;   // sample.metal: the vocabulary in 64 parts of <= 4096, k <= 64 candidates a part
+// sample.metal SampArgs for a request's sampling: sample_run's and a sampled round's (gr_begin), one rule.  bias: a logit bias is
+// added; hl: the rows' penalty history length (0: no penalties)
+struct SampArgsDev {
+    uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
+    float top_p, min_p, inv_t, rep, freq, pres;
+    uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
+};
+SampArgsDev samp_args_of(const strata::kernels::SamplerParams& sp, int64_t V, bool bias, int hl) {
+    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+    uint32_t flags = greedy ? 2u : 0u;
+    if (bias) flags |= 1u;
+    uint32_t pen_n = 0;
+    if (hl > 0 && sp.penalty_last_n > 0) {
+        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+        flags |= 4u;
+    }
+    SampArgsDev a{};
+    a.n_vocab = (uint32_t) V;
+    a.parts = SAMP_PARTS;
+    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
+    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
+    a.pen_n = pen_n;
+    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
+    a.flags = flags;
+    a.top_p = sp.top_p;
+    a.min_p = sp.min_p;
+    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
+    a.rep = sp.penalty_repeat;
+    a.freq = sp.penalty_freq;
+    a.pres = sp.penalty_present;
+    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
+    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
+    return a;
+}
+static_assert(sizeof(SampArgsDev) == 68 && offsetof(SampArgsDev, ctr_lo) == 60, "msl/chain.metal SA_CTR");
+}  // namespace
+
 // ================================================================================== prompts through the matrix units
 // A prompt chunk of T rows (mac-kern's tests/prompt_chain.cpp, on the engine's state): every dense matrix dequantized
 // to fp16 once a chunk and multiplied on the matrix units (MPP), the GDN scan, QSA over the chunk, the routed experts
@@ -4379,18 +4437,42 @@ bool Window::sample_slot_row(int row, const strata::kernels::SamplerParams& sp, 
     return true;
 }
 
+void Window::samp_scratch() {
+    if (scv_.handle) return;
+    scv_ = cx_->alloc(4 * (size_t) MAXT * SAMP_PARTS * 64);
+    sci_ = cx_->alloc(4 * (size_t) MAXT * SAMP_PARTS * 64);
+}
+
+void Window::encode_sampler(std::vector<mtl::Dispatch>& ds, int row0, int n, const SampEnc& se) {
+    const int64_t V = n_vocab_;
+    const size_t cand_off = 4 * (size_t) row0 * SAMP_PARTS * 64;
+    const bool nf = se.nfp != nullptr, cnt = se.cntt != nullptr;
+    mtl::Constants c1;
+    if (nf) c1.b(41, true);
+    if (cnt) c1.b(42, true);
+    const std::string k1 = std::string("samp_part") + (nf ? "#nf" : "") + (cnt ? "#cnt" : "");
+    mtl::Dispatch d1, d2;
+    d1.p = P(lsmp_, "samp_part", c1, k1);
+    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(*se.bias), mtl::Arg::B(*se.hist), mtl::Arg::B(scv_, cand_off),
+               mtl::Arg::B(sci_, cand_off), se.args};
+    if (nf || cnt) d1.args.push_back(nf ? mtl::Arg::B(*se.nfp, 4 * (size_t) row0 * SAMP_PARTS) : mtl::Arg::B(scv_));   // (an unused slot: a buffer)
+    if (cnt) { d1.args.push_back(mtl::Arg::B(*se.cntt)); d1.args.push_back(mtl::Arg::B(*se.delta)); }
+    d1.grid[0] = SAMP_PARTS; d1.grid[1] = (uint32_t) n; d1.tg[0] = 256;
+    push(ds, d1);
+    d2.p = nf ? P(lsmp_, "samp_pick", mtl::Constants().b(41, true), "samp_pick#nf") : P(lsmp_, "samp_pick", {}, "samp_pick");
+    d2.args = {mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::B(tokout_, 4 * (size_t) row0), se.args};
+    if (nf) { d2.args.push_back(mtl::Arg::B(*se.nfp, 4 * (size_t) row0 * SAMP_PARTS)); d2.args.push_back(mtl::Arg::B(*se.nfp, se.nf_out + 4 * (size_t) row0)); }
+    d2.grid[0] = (uint32_t) n; d2.tg[0] = 256;
+    push(ds, d2);
+}
+
 // the chain over logits rows [row0, row0 + n) of lm_, written to tokout_[row0 ..]; row r's draw is Philox(seed, counter + r - row0)
 bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist_in, int hl, std::string& err) {
     const int Tn = n;
     const int64_t V = n_vocab_;
-    constexpr uint32_t PARTS = 64;
+    constexpr uint32_t PARTS = SAMP_PARTS;
     if (V > (int64_t) PARTS * 4096) { err = "metal sampler: the vocabulary is wider than 64 parts of 4096"; return false; }
-    if (!scv_.handle) {
-        scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
-        sci_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
-    }
-    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-    uint32_t flags = greedy ? 2u : 0u;
+    samp_scratch();
     // the logit bias: a device array of n_vocab floats (unified memory: read as it is, copied into the sampler's own buffer)
     if (sp.logit_bias != nullptr) {
         if (sbias_cap_ < 4 * (size_t) V) {   // (an earlier request without a bias left the 16-byte stand-in)
@@ -4399,51 +4481,28 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
             sbias_cap_ = 4 * (size_t) V;
         }
         std::memcpy(sbias_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);   // (a cudaMalloc'd array: the runtime's CPU view)
-        flags |= 1u;
     } else if (!sbias_.handle) {
         sbias_ = cx_->alloc(16);
         sbias_cap_ = 16;
     }
-    uint32_t pen_n = 0;
-    if (hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0) {
-        pen_n = (uint32_t) std::min(sp.penalty_last_n, hl);
+    const bool pen = hist_in != nullptr && hl > 0 && sp.penalty_last_n > 0;
+    if (pen) {
         const size_t need = 4 * (size_t) MAXT * (size_t) hl;
         if (shist_cap_ < need) { if (shist_.handle) cx_->free(shist_); shist_ = cx_->alloc(need); shist_cap_ = need; }
         std::memcpy(shist_.ptr, strata::gpu::host_view(hist_in), 4 * (size_t) Tn * (size_t) hl);
-        flags |= 4u;
     } else if (!shist_.handle) {
         shist_ = cx_->alloc(16); shist_cap_ = 16;
     }
-    struct SampArgs {
-        uint32_t n_vocab, parts, k, hist_len, pen_n, min_keep, flags;
-        float top_p, min_p, inv_t, rep, freq, pres;
-        uint32_t seed_lo, seed_hi, ctr_lo, ctr_hi;
-    } a{};
-    a.n_vocab = (uint32_t) V;
-    a.parts = PARTS;
-    a.k = greedy ? 1u : (uint32_t) ((sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64);
-    a.hist_len = (flags & 4u) ? (uint32_t) hl : 0u;
-    a.pen_n = pen_n;
-    a.min_keep = (uint32_t) std::max(1, sp.min_keep);
-    a.flags = flags;
-    a.top_p = sp.top_p;
-    a.min_p = sp.min_p;
-    a.inv_t = greedy ? 1.0f : 1.0f / sp.temperature;
-    a.rep = sp.penalty_repeat;
-    a.freq = sp.penalty_freq;
-    a.pres = sp.penalty_present;
-    a.seed_lo = (uint32_t) sp.seed; a.seed_hi = (uint32_t) (sp.seed >> 32);
-    a.ctr_lo = (uint32_t) sp.counter; a.ctr_hi = (uint32_t) (sp.counter >> 32);
-    mtl::Dispatch d1, d2;
-    d1.p = P(lsmp_, "samp_part", {}, "samp_part");
-    const size_t cand_off = 4 * (size_t) row0 * PARTS * 64;
-    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(sbias_), mtl::Arg::B(shist_), mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::V(a)};
-    d1.grid[0] = PARTS; d1.grid[1] = (uint32_t) Tn; d1.tg[0] = 256;
-    d2.p = P(lsmp_, "samp_pick", {}, "samp_pick");
-    d2.args = {mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::B(tokout_, 4 * (size_t) row0), mtl::Arg::V(a)};
-    d2.grid[0] = (uint32_t) Tn; d2.tg[0] = 256;
+    const SampArgsDev a = samp_args_of(sp, V, sp.logit_bias != nullptr, pen ? hl : 0);
+    std::vector<mtl::Dispatch> ds;
+    SampEnc se;
+    se.args = mtl::Arg::V(a);
+    se.bias = &sbias_;
+    se.hist = &shist_;
+    nb_ = false;
+    encode_sampler(ds, row0, Tn, se);
     const double t0 = now_ms();
-    cx_->run_graph({d1, d2});
+    cx_->run_graph(ds);
     ++samp_windows_;
     static const bool st = std::getenv("STRATA_METAL_SAMPLE_STATS") != nullptr;
     if (st && samp_windows_ % 200 == 0)

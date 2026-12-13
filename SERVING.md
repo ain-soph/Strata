@@ -1,4 +1,4 @@
-# ain-soph/Strata `serving-slim`: what this branch changes from upstream
+# ain-soph/Strata `serving-slim` + chain (`chain-slim`): what this branch changes from upstream
 
 One branch for both models served on an Apple M5 Ultra (96 GB): **Qwen4-35B-A3B** (unsloth UD-Q6_K_XL,
 `STRATA_GEOMETRY=q4_lite`, `build-metal-q4lite`; also the AtomicChat Qwen4 entry) and **Qwen3.8-Flash-Next** (AtomicChat
@@ -13,7 +13,8 @@ It replaces the 45-commit `serving-unify` stack (2026-12-06 / 12-13) and the 8-p
 cross-call host prefetch, fast load and the decode rewrites, the K6 / K2 decode tiles, routed down + combine and Metal
 `--dump-routing`, the ttft-opt warm-up / short-read / SSD-direct park / histogram aggregation, `--prefill auto` 2048-row
 calls (the R1 Flash-Next A/B decides between `--prefill 8192` and `upr/prefill-auto-2048`), the MTP head kernels
-(upstream only: `upr/mtp-head-kernels`), and the GPU-driven rounds (the chain, added on top of this stack separately).
+(upstream only: `upr/mtp-head-kernels`). The GPU-driven rounds (the chain) are #12-#16, on top of the slim stack (branch
+`chain-slim-20261213`; `serving-slim-20261213` is the stack without them).
 
 ## Builds
 
@@ -45,9 +46,15 @@ The Metal engine is compiled for one geometry (`STRATA_GEOMETRY`), so the two mo
 | 8 | Metal: keep compiled shader libraries in an own cache when macOS's cache loses them | first request after a lost shader cache 12-15 s → 0.9-1.4 s | on (needs Xcode's metal compiler); `STRATA_METAL_LIBCACHE=0` off | = `upr/libcache`: Draft PR, complements #8193. Drop when merged |
 | 9 | mtl_rt library cache: sweep ended fills' temporaries | the first open of the cache folder removes `<key>.metallib.<pid>.*` of ended processes (or a day old); the fill checks its source write; ctest `libcache_sweep` (host) | always with #8 | Add to the #8 PR as a second commit. Drop when merged |
 | 10 | settings register: this stack's own `STRATA_*` names | `COMPACT_BATCH`, `BATCH_MTP`, `BATCH_MTP_DRAFTS`, `QSA_UNDO` (#5-#8 register theirs); `tools/settings_register.py --check` passes | - | Goes with #2-#4. Drop with them |
-| 11 | SERVING.md (this file) | - | - | Never upstream; rewritten at every rebase |
+| 11 | SERVING.md (this file) | - | - | Never upstream; rewritten at every rebase (the chain rows: a commit on top) |
+| 12 | Metal window: `encode_window`, its `EncMode`, the position slots by name (`pos_slots.h`), `STRATA_METAL_ENC_CHECK` | one function encodes a window (Window::run's and a GPU-driven round's); every position-dependent argument is a named slot with one formula; `ENC_CHECK=1` re-encodes every cached window and compares it with the patched one | always; `ENC_CHECK` check only | Chain PR 1 (prerequisite refactor, no behaviour change). Drop when merged |
+| 13 | Metal GPU-driven decode rounds P0 (`STRATA_METAL_CHAIN=1`) | a greedy MTP request decodes in rounds the GPU drives (one command buffer a round: verify window, accept / stop / QSA undo / PLE history, the MTP draft round, the GDN fold); `msl/chain.metal`, `chain_ring.h`, `tests/chain_parity`. Code in `window_chain.inc` / `window_chain_members.inc` and `program/metal_chain/*.inc` (generate.cpp: one include line per hook) | opt-in; `CHAIN_PUB_S` / `CHAIN_DRAIN_S` deadlines, `CHAIN_T1FOLD` (on), test hooks `CHAIN_FAULT`, `NAN_AT`, `CHAIN_PROF` | Chain PR 2. Drop when merged |
+| 14 | ... P1: windows of 1..8 rows from the host's rule, the STOP gate, K4 draft gates, lookup windows encoded ahead, the rounds' own draft-costs table | Qwen4 release bar about +10%, Flash-Next about +8% (R1) | with #13; `CHAIN_K4`, `CHAIN_AHEAD` on (`=0` off); bench hooks `CHAIN_NOGATE`, `CHAIN_ALT` | Chain PR 3. Drop when merged |
+| 15 | ... P2: sampled, penalised and biased heads in the chain | the rounds sample as `Verifier::run` (shared `encode_sampler`, Philox per position, penalty rows / count table) | with #13; `CHAIN_PENCNT` (64) | Chain PR 4. Drop when merged |
+| 16 | settings register: the chain's `STRATA_*` names | 14 names; `--check` passes | - | Goes with #12-#15 |
 
-Size without the chain: 11 commits; see `runs/slim-20261213/CHECKPOINT.md` in the serving repo for lines per file and the range-diff
+Size without the chain: 11 commits (the chain: 5 more, +4132 / -179 lines in `engine`, of them generate.cpp +23 / -1,
+window.cpp +328 / -154, verify.cpp 0; see `runs/chain-ext-20261205/SLIM-CHAIN-20261213.md`); see `runs/slim-20261213/CHECKPOINT.md` in the serving repo for lines per file and the range-diff
 against the full stack and the `upr/*` branches.
 
 ## Serving settings
@@ -60,6 +67,7 @@ against the full stack and the `upr/*` branches.
   decided yet: the R1 A/B picks either `--prefill 8192` (a change in the templates) or `upr/prefill-auto-2048` (the
   `serving-slim-pa2048` arm, a patch on this stack); until then this stack reads Flash-Next prompts with `auto`.
   `STRATA_METAL_IQ_DEC_OPT` / `STRATA_METAL_W_DOT` are not read by this stack (the kernels they switched off are not in it).
+- The chain (both models once R1 passes): `STRATA_METAL_CHAIN=1`; its other switches stay at their defaults.
 
 ## Acceptance
 

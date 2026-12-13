@@ -42340,6 +42340,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_MTP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 115,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2de86ccbd6",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "2de86ccbd6",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "ain-soph/metal",
+   "note": "=1 with STRATA_METAL_COMPACT_BATCH=1 and --batch 2: each batch slot drafts with MTP and its rows verify in the shared batch window (concurrent MTP, SERVING.md row 'concurrent MTP'); STRATA_METAL_MTP_CHAIN=0 or STRATA_METAL_BATCH_ROWS=0 turn it off again. Set by the Flash-Next entry.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_BATCH_MTP_DRAFTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3078,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2de86ccbd6",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "2de86ccbd6",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "Concurrent MTP: drafts per slot and batch window (default 1; 2 measured slower on M5 Ultra, a verify row of two conversations costs ~3.5 ms).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"
@@ -42408,6 +42474,51 @@
    "status": "default",
    "owner": "metal/engine",
    "note": "[auto] tunable with a built-in default 0.15 (metal/src/engine/stream.cpp:129)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_COMPACT_BATCH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8546,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8547,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1029,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ddfbc612e0",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "2de86ccbd6",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "ain-soph/metal",
+   "note": "=1 with --batch 2: two sequence states instead of three; a prompt read reuses one of the two batch states (Flash-Next 262K x 2 peak wired 70.9 -> 67.1 GB, SERVING.md row 'compact'). Set by the Flash-Next entry.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44416,6 +44527,39 @@
    "status": "rollback",
    "owner": "metal/engine",
    "note": "0 = a multi-row decode window scores the QSA blocks with qsa_score (a grid row per token) instead of qsa_score_t",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_UNDO",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 126,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "cc7f1ceec4",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "cc7f1ceec4",
+   "last_date": "2026-12-13",
+   "status": "rollback",
+   "owner": "ain-soph/metal",
+   "note": "QSA indexer tail undo (default on): a rejected draft row's raw indexer key is put back into tail[cell % 4], so long-context decode does not depend on the window sizes (SERVING.md row 'QSA tail undo'); =0 the old behaviour.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -24,7 +24,12 @@
                         std::printf("ERR %s\n", e.c_str());
                     };
                     pk.w.mask = (1u << pk.T) - 1u;
-                    if (!strata::metal_engine::chain_begin(pk.w, p, S_mtp - 1, lim(), o.eos_ids.data(), (int) o.eos_ids.size(), err)) {
+                    strata::metal_engine::ChainSamp csp;
+                    csp.sp = ver.chain_sampling();
+                    csp.pen_tail = consumed.data() + pen_gen0;
+                    csp.n_tail = (int64_t) (consumed.size() - pen_gen0);
+                    csp.pen_h = hist_n;
+                    if (!strata::metal_engine::chain_begin(pk.w, p, S_mtp - 1, lim(), o.eos_ids.data(), (int) o.eos_ids.size(), csp, err)) {
                         chain_err(err);
                         return 1;
                     }

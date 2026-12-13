@@ -3,7 +3,9 @@
 // is compiled where the include line stands, with the names in scope there (the serve loop, before the request's decode loop).
 #if defined(STRATA_GPU_METAL)
             // STRATA_METAL_CHAIN=1 (off by default): this request's decode rounds GPU-driven (window.cpp Window::gr_*,
-            // strata/program/metal_chain.hpp).  A greedy MTP request; it starts after the first window.  Every round's window is this
+            // strata/program/metal_chain.hpp).  An MTP request, greedy or (P2) sampled, penalised or biased: the rounds sample as
+            // Verifier::run does (its SampArgs, Philox(seed, the row's position), the penalty rows of consumed[pen_gen0 ..] and the
+            // window, which the GPU keeps as the rounds commit).  It starts after the first window.  Every round's window is this
             // loop's (chain_pick below = the window rule here: the min-p rule over the drafts, suffix lookups by the draft policy, the
             // lookup chain, a learning stretch's forced sizes; the host's rows go to the GPU by a mask, the MTP's stay there), and the
             // rows each round commits, prints and bounds (serve_stop_bound / the hold, with the request's 64-bit ids and counts) are
@@ -22,7 +24,7 @@
                 std::string& why = chain_why;
                 if (!use_mtp || req_df2 || use_df2) why = "no MTP drafter alone";
                 else if (gated_proposal || mtp.prob()) why = "probabilistic drafts";
-                else if (!req_sp.greedy || hist_n > 0 || !req_bias.empty()) why = "a sampled or penalised head";
+                else if (mtp.coupled()) why = "coupled sampled drafts";
                 else if (req_logprobs >= 0) why = "logprobs";
                 else if (fol != nullptr || df2_trace != nullptr) why = "a diagnostic switch";
                 else if (S_mtp < 2 || S_mtp > strata::metal_engine::kChainMaxT || pipe || kvg.on) why = "not one plain sequence with MTP windows of 2..8";

@@ -226,6 +226,13 @@ public:
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    /// The Metal GPU-driven decode rounds (STRATA_METAL_CHAIN): the sampling run() hands the Metal window for a window's head rows -
+    /// null when run() keeps the argmax (greedy, no penalty history, no logit bias: run()'s own test).  Its counter is not the
+    /// rounds' (each round's is its first position, as run() sets it).
+    const strata::kernels::SamplerParams* chain_sampling() const {
+        const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+        return head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) ? &sampling_ : nullptr;
+    }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that

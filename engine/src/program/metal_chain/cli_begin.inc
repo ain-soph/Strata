@@ -16,7 +16,7 @@
             std::string& why = chain_why;
             if (!use_mtp || spec_uses_df2) why = "no MTP drafter";
             else if (gated_proposal || mtp.prob()) why = "probabilistic drafts";
-            else if (!(sp.greedy || sp.temperature <= 0.0f)) why = "a sampled head";
+            else if (mtp.coupled()) why = "coupled sampled drafts";
             else if (!follow.empty() || hashes != nullptr || !t_cycle.empty() || o.spec_corrupt > 0) why = "a diagnostic switch";
             else if (S_mtp < 2 || S_mtp > strata::metal_engine::kChainMaxT) why = "MTP windows of 2..8 only";
             else if (chain_nan_inject_set()) why = "STRATA_NAN_INJECT (a test hook counting the host path's windows)";

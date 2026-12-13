@@ -270,6 +270,31 @@ public:
     // meaningless.  0 = off (index within the call).
     void set_cut_period(int p) { cut_period_ = p > 0 && p <= kMaxCuts ? p : 0; }
     int cut_period() const { return cut_period_; }
+    // ---- GPU-driven rounds (qwen4-fused step 1, STRATA_METAL_CHAIN): command buffers encoded ahead and committed later.
+    // encode_cb: `ds` in concurrent encoders on the main queue, NOT committed.  marks (sorted by `at`) end the encoder before
+    // dispatch `at` (a new one follows): kind CB_WAIT makes the buffer wait there for the chain event to reach v (the host's
+    // inputs are in place); kind CB_SIGNAL signals the publish event with v once the dispatches before `at` are complete (the
+    // host reads what they wrote after pub_wait sees v: Metal's synchronization point for shared memory inside a buffer).
+    // Returns a retained token: commit_cb() it, or drop_cb() it (released unused).  cb_wait() blocks until a committed one has
+    // completed, returns its GPU start / end (seconds, the GPU clock) and its error text, and releases it; cb_done() asks
+    // without blocking.
+    enum { CB_WAIT = 0, CB_SIGNAL = 1 };
+    struct CbMark { size_t at; int kind; uint64_t v; };
+    void* encode_cb(const std::vector<Dispatch>& ds, const std::vector<CbMark>& marks);
+    void commit_cb(void* cb);
+    void drop_cb(void* cb);
+    bool cb_done(void* cb);
+    // timeout_s > 0: give up after that long (returns false, *timed_out = true; the buffer may still run: whatever it reads must
+    // stay alive, so the caller does not go on - the GPU-driven rounds end the process); <= 0: no limit
+    bool cb_wait(void* cb, double* gpu_start, double* gpu_end, std::string* error = nullptr, double timeout_s = 0.0,
+                 bool* timed_out = nullptr);
+    void chain_signal(uint64_t v);       // the chain event's value from the host
+    uint64_t chain_value() const;        // its value now
+    // spin until the publish event reaches v: true; false when `newest` (the newest committed buffer, may be null) has completed
+    // without signalling it (a failed buffer), or after timeout_s
+    bool pub_wait(uint64_t v, void* newest, double timeout_s);
+    uint64_t pub_value() const;
+
     // One command buffer per `run_cb` call, empty or not: measures commit+wait round trips.
     double run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds = nullptr);
 

@@ -21,6 +21,7 @@
 #include "stream.h"
 #include "geo.h"
 #include "pos_slots.h"
+#include "chain_ring.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
@@ -56,6 +57,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <signal.h>
 #include <unistd.h>
 #include <map>
+#include <deque>
+#include <atomic>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -273,6 +276,7 @@ struct PromptBufs {
 const float* const* g_embd_rows = nullptr;
 const int32_t* g_mrope_host = nullptr;
 const int32_t* g_mrope_dev = nullptr;
+int64_t g_mrope_cells = 0;   // the host table's cells (generate.cpp: --max-context + 64; 0 = not told)
 
 // the looped core's LoRA targets (loop.inc): the projections a pass's LoRA adds to
 enum LoopT { kGdnQkv, kGdnZ, kGdnA, kGdnB, kGdnOut, kQsaQ, kQsaK, kQsaV, kQsaO, kMoeGate, kShGate, kShUp, kShDown, kAttn, kMlp, kLoopT };   // kAttn / kMlp: strata_dual_coda_loop_v1
@@ -416,7 +420,7 @@ private:
     void ple_cpu(int T);
     // how a window is encoded: Window::run's way (the default), or a GPU-driven round's (the PLE projections after layer 0, behind
     // a wait the caller puts at the index pushed to `waits`); everything else is the same encoding
-    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; };
+    struct EncMode { bool ple_late = false; std::vector<size_t>* waits = nullptr; bool chain_head = false; };
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head, const EncMode& m);
     void encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0, bool head) { encode_window(ds, Tn, pos0, head, EncMode()); }
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
@@ -728,7 +732,7 @@ private:
     double lp_lse_ = 0.0;
     std::vector<float> lp_row_;
     std::vector<std::pair<float, int32_t>> lp_top_;
-    void logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head);
+    void logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head);   // (logpos_row with the window's head row 0)
     // STRATA_METAL_PROFILE=1: where a window's time goes, per window size (printed when the window goes away)
     struct Prof { int64_t n = 0; double pre = 0, rg = 0, gpu = 0, fin = 0, all = 0; };
     std::map<int, Prof> prof_;
@@ -807,7 +811,9 @@ private:
     bool mrope_on() const { return g_mrope_host != nullptr; }
     void mrope_sync(int64_t c0, int64_t n) {
         if (!mrope_on()) return;
-        const int64_t a = std::max<int64_t>(0, c0 & ~(int64_t) 3), b = std::min<int64_t>(max_cells_, c0 + n);
+        int64_t b = std::min<int64_t>(max_cells_, c0 + n);
+        if (g_mrope_cells > 0) b = std::min<int64_t>(b, g_mrope_cells);   // (never past the host table: it is shorter than mrope_)
+        const int64_t a = std::max<int64_t>(0, c0 & ~(int64_t) 3);
         // a batch slot's own window (activate, the slot-by-slot path): the slot's table, not the process's
         const SeqSet* live = active_ != 0 && (size_t) active_ < sets_.size() ? sets_[(size_t) active_].get() : nullptr;
         const int32_t* src = live != nullptr && live->mrope.bytes > 0 ? live->mrope.as<int32_t>() : g_mrope_host;
@@ -838,6 +844,17 @@ private:
     int lchain_ = -1;
     bool chain_ = false;
     mtl::Buffer dout_, dprob_, posv_, dmap_;
+
+    // (ttft-opt) a selecting window at pos0 takes the split selection (qsa_topk_part + qsa_topk_merge) past ~256K cells
+    // (qsa_select_bench: 116K 0.041 -> 0.10 ms, 915K 0.25 -> 0.18 a row); STRATA_METAL_TOPK_SPLIT=0 never,
+    // STRATA_METAL_TOPK_SPLIT_MIN=cells the threshold.  Window::run and the GPU-driven rounds take this one rule; the ids are
+    // bitwise those of qsa_topk2 either way, only the time differs.
+    bool tk_split_at(int64_t pos0, int Tn, bool sel) const {
+        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
+        static const int64_t min_cells = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 262144;
+        return on && sel && !rows_ && pos0 + Tn > min_cells;
+    }
+#include "window_chain_members.inc"   // the GPU-driven rounds' members (STRATA_METAL_CHAIN=1, window_chain.inc)
 };
 
 namespace {
@@ -1423,7 +1440,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const int gi = loop_gi(l);
         // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
         // from the inputs kept per layer (qkvL_ ...)
-        const bool self_commit = ntok == 1;
+        const bool self_commit = ntok == 1 && !gr_nocommit_;   // (a GPU-driven round may fold its one row at its end instead)
         const uint32_t cm = self_commit ? 1u : 0u;
         const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4, o_z = (size_t) gi * MAXT * G_ZV * 4;
         gemv(ds, T(b + "attn_qkv.weight"), XA_, qkvL_, G_CONV, ntok, o_qkv);
@@ -1918,12 +1935,9 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
     if (ple_on_ && !m.ple_late) ple_proj();
     cur_inj_ = 0;
     layer(ds, 0, Tn, pos0);
-    if (ple_on_ && m.ple_late) {
-        if (m.waits) m.waits->push_back(ds.size());
-        ple_proj();
-    }
     if (ple_on_) {
-        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
+        // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used).  It does not read emb_, pkey_
+        // or pval_: a GPU-driven round runs it before its PLE wait, beside the host's table read
         const gguf::Tensor& tn = T("blk.1.hc_attn_norm.weight");
         GrArgs a{N, HC, LR, (uint32_t) Tn, 1u, eps_};
         mtl::Dispatch d1;
@@ -1934,6 +1948,10 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
         d1.grid[1] = Tn;
         d1.tg[0] = 256;
         push(ds, d1);
+        if (m.ple_late) {
+            if (m.waits) m.waits->push_back(ds.size());
+            ple_proj();
+        }
         // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
         struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
         auto off = [&](const char* n) { return T(n).offset; };
@@ -1964,6 +1982,11 @@ void Window::encode_window(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0,
     // ---- the final mixer and the head
     gr_read(ds, "output_hc", true, XA_, true, Tn);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
+    if (head && m.chain_head) {   // a GPU-driven round's head (window_chain.inc)
+        gr_head(ds, Tn, m);
+        return;
+    }
+    if (head && nan_env_) nan_rows_push(ds);   // STRATA_METAL_NAN_AT (test hook): the row ninj_ names
     if (head) {
         ArgArgs a{(uint32_t) n_vocab_, 120};
         mtl::Dispatch d1, d2;
@@ -2084,13 +2107,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         if (!main_ss_->ple.table->gather_batch(rows, (size_t) Tn, emb_.as<float>(), err)) return false;
     }
     tp_pre_ = now_ms();
+    if (head) nan_arm(pos0, Tn);   // STRATA_METAL_NAN_AT (test hook, window_chain.inc)
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
-    {   // the split selection pays past ~256K cells (qsa_select_bench: 116K 0.041 -> 0.10 ms, 915K 0.25 -> 0.18 a row);
-        // STRATA_METAL_TOPK_SPLIT=0 never, STRATA_METAL_TOPK_SPLIT_MIN=cells the threshold.  Part of the cached window's key.
-        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
-        static const int64_t min_cells = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 262144;
-        tk_split_now_ = on && sel && !rows_ && pos0 + Tn > min_cells;
-    }
+    tk_split_now_ = tk_split_at(pos0, Tn, sel);   // (ttft-opt; part of the cached window's key)
     if (sel) qdirty_ = true;
     else if (qdirty_) {
         for (int t = 0; t < MAXT; ++t)
@@ -2358,8 +2377,14 @@ bool Window::stream_arena(std::string& err) {
 }
 
 void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
+    if (!head) return;
+    logpos_row(Tn, tokens, pos0, lm_.as<float>());
+}
+
+// (a GPU-driven round's row 0 comes from its chain_lpcopy slot, read when its buffer has completed)
+void Window::logpos_row(int Tn, const int32_t* tokens, int64_t pos0, const float* row) {
     static const char* path = std::getenv("STRATA_METAL_LOGPOS");
-    if (path == nullptr || !head) return;
+    if (path == nullptr) return;
     if (logpos_ == nullptr) logpos_ = std::fopen(path, "ab");
     if (logpos_ == nullptr) return;
     if (lp_pend_ && Tn >= 1 && pos0 == lp_pos_ + 1) {
@@ -2373,7 +2398,7 @@ void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
     lp_pend_ = false;
     if (Tn != 1) return;
     if (lp_first_ < 0) lp_first_ = pos0;
-    const float* lg = lm_.as<float>();
+    const float* lg = row;
     lp_row_.assign(lg, lg + n_vocab_);
     float mx = lg[0];
     int32_t am = 0;
@@ -2586,6 +2611,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    gr_shutdown();   // (no GPU-driven round may outlive the buffers it reads: they are unretained)
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
@@ -2808,6 +2834,7 @@ bool Window::slots_init(const std::vector<strata::core::SessionState*>& slots, s
 }
 
 void Window::select_main_slot(int slot) {
+    ++gr_gen_;   // (the GPU-driven rounds' generation: a slot change is a new one)
     // A staged host read only belongs to the previous request.
     pc_drain();
     pc_next_ = {};
@@ -2835,6 +2862,7 @@ void Window::select_main_slot(int slot) {
 
 // Both requests are idle. Move their logical ownership without copying the context.
 void Window::exchange_slots(int a, int b) {
+    ++gr_gen_;   // (the GPU-driven rounds' generation: a slot change is a new one)
     activate(0);
     const size_t set_a = (size_t) a + 1, set_b = (size_t) b + 1;
     std::swap(sets_[set_a], sets_[set_b]);
@@ -3431,6 +3459,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
                  gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
                  dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
+    if (const char* e = std::getenv("STRATA_METAL_CHAIN"); e != nullptr && std::string(e) == "1") gr_prewarm();
     return true;
 }
 
@@ -3560,27 +3589,32 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.k_layernorm.weight")),
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), dkv(0), dkv(1),
                   dkv(2), dkv(3), mtl::Arg::B(mtail_[0]), mtl::Arg::B(mdead_[0]),
-                  mtl::Arg::B(mpooled_[0]), mtl::Arg::V(qa), mdmrope_ ? mtl::Arg::B(mropeBig_, (size_t) mdphys_ * st_mrope_) : mtl::Arg::B(mrope_)};
+                  mtl::Arg::B(mpooled_[0]), gr_mq_qa_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_qa_) : mtl::Arg::V(qa),
+                  mdmrope_ ? mtl::Arg::B(mropeBig_, (size_t) mdphys_ * st_mrope_) : mtl::Arg::B(mrope_)};
         d.grid[0] = G_QPREP; d.grid[1] = n; d.tg[0] = 256;
         push(ds, d);
     }
     if (!full) return;
     // ---- dense attention over the window of cells up to this one (the draft layer's rule), the output gate, o_proj
     {
-        int* ids = mqids_.as<int>() + (size_t) slot * G_BUD;
-        const int64_t first = std::max<int64_t>(0, cell0 - 2050);
-        for (int64_t c = first; c <= cell0; ++c) ids[c - first] = (int) c;
+        if (gr_mq_qa_ < 0) {   // (a GPU-driven round: chain_ids writes the lists from the round's own cells)
+            int* ids = mqids_.as<int>() + (size_t) slot * G_BUD;
+            const int64_t first = std::max<int64_t>(0, cell0 - (G_BUD - 1));   // (the draft layer's window: G_BUD cells)
+            for (int64_t c = first; c <= cell0; ++c) ids[c - first] = (int) c;
+        }
         mtl::Dispatch at;
         at.p = P(lqsa_, "qsa_attn", {}, "qsa_attn");
         at.args = {mtl::Arg::B(qcur_), dkv(0), dkv(1), dkv(2), dkv(3),
-                   mtl::Arg::B(mqids_, (size_t) slot * G_BUD * 4), mtl::Arg::B(part_), mtl::Arg::V(qa)};
+                   mtl::Arg::B(mqids_, (size_t) slot * G_BUD * 4), mtl::Arg::B(part_),
+                   gr_mq_qa_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_qa_) : mtl::Arg::V(qa)};
         at.grid[0] = G_QCHUNKS; at.grid[1] = G_QKV; at.grid[2] = 1; at.tg[0] = 256;
         push(ds, at);
         mtl::Dispatch m;
         m.p = P(lqsa_, "qsa_merge", {}, "qsa_merge");
         QsaArgs am = qa;
         am.n_tok = MAXT;
-        m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
+        m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b),
+                  gr_mq_am_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_am_) : mtl::Arg::V(am)};
         m.grid[0] = G_QH; m.grid[1] = 1; m.tg[0] = 256;
         push(ds, m);
         gm(L + "self_attn.o_proj.weight", XQ_, mbo_, N, 1);
@@ -3825,7 +3859,6 @@ bool Window::copy_logits(int t, float* host) const {
     std::memcpy(host, lm_.as<float>() + (size_t) t * n_vocab_, (size_t) n_vocab_ * 4);
     return true;
 }
-
 
 // ================================================================================== prompts through the matrix units
 // A prompt chunk of T rows (mac-kern's tests/prompt_chain.cpp, on the engine's state): every dense matrix dequantized
@@ -4655,6 +4688,7 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
     return ok;
 }
 
+#include "window_chain.inc"
 #include "prompt_chain.inc"
 #include "loop.inc"
 #include "dflash2.inc"

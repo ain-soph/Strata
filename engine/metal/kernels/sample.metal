@@ -25,37 +25,78 @@ static inline void tg_argmax(thread float& bv, thread int& bi, threadgroup float
     for (int k = 0; k < 8; ++k) better(bv, bi, sv[k], si[k]);
 }
 
+// ARG_NF (function constant 40; the GPU-driven decode rounds, window.cpp gr_var): each row's #879 fact on the GPU as well -
+// a value whose exponent is all ones (NaN, +inf, -inf; Verifier's metal_scan_rows / the CUDA kernel's bit test) marks the
+// row: argmax_part writes a flag per (row, part), argmax_final ORs a row's parts into nf_out[row].  Without the constant
+// (every other caller) the two kernels are as before.
+constant bool ARG_NF [[function_constant(40)]];
+constant bool ARG_NF_ = is_function_constant_defined(ARG_NF) && ARG_NF;
+
 kernel void argmax_part(device const float* logits [[buffer(0)]], device float* pv [[buffer(1)]],
                         device int* pi [[buffer(2)]], constant ArgArgs& a [[buffer(3)]],
+                        device uint* nfp [[buffer(4), function_constant(ARG_NF_)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sv[8];
     threadgroup int si[8];
+    threadgroup uint sb[8];
     const uint t = tg.y, per = (a.n_vocab + a.parts - 1) / a.parts;
     const uint b0 = tg.x * per, b1 = min(b0 + per, a.n_vocab);
     device const float* l = logits + t * a.n_vocab;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
+    uint bad = 0;
     for (uint i = b0 + tid; i < b1; i += 256) {
         const float v = l[i];
+        if (ARG_NF_) bad |= uint((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u);
         if (!isnan(v)) better(bv, bi, v, int(i));
     }
-    tg_argmax(bv, bi, sv, si, sg, lane);
-    if (tid == 0) { pv[t * a.parts + tg.x] = bv; pi[t * a.parts + tg.x] = bi; }
+    if (ARG_NF_) {
+        bad = simd_or(bad);
+        if (lane == 0) sb[sg] = bad;
+    }
+    tg_argmax(bv, bi, sv, si, sg, lane);   // (its threadgroup barrier orders sb too)
+    if (tid == 0) {
+        pv[t * a.parts + tg.x] = bv;
+        pi[t * a.parts + tg.x] = bi;
+        if (ARG_NF_) {
+            uint b = 0;
+            for (int k = 0; k < 8; ++k) b |= sb[k];
+            nfp[t * a.parts + tg.x] = b;
+        }
+    }
 }
 
 kernel void argmax_final(device const float* pv [[buffer(0)]], device const int* pi [[buffer(1)]],
                          device int* out [[buffer(2)]], constant ArgArgs& a [[buffer(3)]],
+                         device const uint* nfp [[buffer(4), function_constant(ARG_NF_)]],
+                         device uint* nf_out [[buffer(5), function_constant(ARG_NF_)]],
                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sv[8];
     threadgroup int si[8];
+    threadgroup uint sb[8];
     const uint t = tg.x;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (uint k = tid; k < a.parts; k += 256) better(bv, bi, pv[t * a.parts + k], pi[t * a.parts + k]);
+    uint bad = 0;
+    for (uint k = tid; k < a.parts; k += 256) {
+        better(bv, bi, pv[t * a.parts + k], pi[t * a.parts + k]);
+        if (ARG_NF_) bad |= nfp[t * a.parts + k];
+    }
+    if (ARG_NF_) {
+        bad = simd_or(bad);
+        if (lane == 0) sb[sg] = bad;
+    }
     tg_argmax(bv, bi, sv, si, sg, lane);
-    if (tid == 0) out[t] = bi;
+    if (tid == 0) {
+        out[t] = bi;
+        if (ARG_NF_) {
+            uint b = 0;
+            for (int k = 0; k < 8; ++k) b |= sb[k];
+            nf_out[t] = b;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

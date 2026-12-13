@@ -3732,6 +3732,7 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
 // runtime holds a sticky error, with "ERR fatal GPU error: ..." as its last stdout line: the server fails the request in flight with a 503
 // and starts the engine again on the next request, like any engine death.
 // STRATA_INJECT_FATAL=N (a test hook, off when unset): the Nth decode window fails with the text of a real fatal error, the same way.
+#include "metal_chain/host.inc"   // STRATA_METAL_CHAIN (GPU-driven decode rounds): the program's file-scope part
 [[noreturn]] static void exit_gpu_fatal(const std::string& what) {
     std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
     std::fflush(stderr);
@@ -6647,6 +6648,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         strata::kernels::mrope_table_set(d_mrope);
+#if defined(STRATA_GPU_METAL)
+        strata::metal_engine::mrope_cells_set(cells);
+#endif
     }
     strata::kernels::ple_set_native_postops(o.native_ple_postops);
     // before session_init: every graph captured from here on has the vector's kernels where it applies
@@ -25001,7 +25005,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+            #include "metal_chain/serve_begin.inc"   // STRATA_METAL_CHAIN=1: this request's rounds GPU-driven or not
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                #include "metal_chain/serve_round.inc"   // STRATA_METAL_CHAIN=1: the request's rounds on the GPU
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -25964,6 +25970,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+#if defined(STRATA_GPU_METAL)
+            chain_count_report("serve");
+#endif
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
@@ -27677,8 +27686,10 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        #include "metal_chain/cli_begin.inc"   // STRATA_METAL_CHAIN=1: the CLI's rounds GPU-driven or not
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
+            #include "metal_chain/cli_round.inc"   // STRATA_METAL_CHAIN=1: the CLI's rounds on the GPU
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -28058,6 +28069,9 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
         if (spec_cost) std::printf("%-24s %s\n", "spec cost table", policy.cost_table_text().c_str());
+#if defined(STRATA_GPU_METAL)
+        chain_count_report("generate");
+#endif
         if (!t_cycle.empty()) {
             std::printf("%-24s", "window cost (ms/round)");
             for (size_t i = 1; i < t_cycle_ms.size(); ++i)

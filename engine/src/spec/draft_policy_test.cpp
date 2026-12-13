@@ -952,6 +952,68 @@ int main() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
+    {
+        // lookup_sizes (the GPU-driven rounds' guess of the next lookup window, encoded ahead): whenever choose() takes a lookup, its size is one of
+        // them, whatever MTP window the lookup is weighed against; and it counts nothing (a learning stretch's forced sizes are choose()'s to count)
+        const auto agree = [](DraftPolicy& p, int k, int m, int pad, int& takes, int& two) {
+            bool ok = true;
+            const unsigned g = p.lookup_sizes(k, m, pad);
+            if (__builtin_popcount(g) > 1) ++two;
+            for (int tm = 1; tm <= p.max_t(); ++tm) {
+                const DraftPolicy::Pick c = p.choose(tm, k, m, pad);
+                if (c.lookup) { ++takes; ok = ok && ((g >> c.t) & 1u); }
+            }
+            return ok && __builtin_popcount(g) <= 2;
+        };
+        bool ok = true;
+        int takes = 0, two = 0;
+        for (int seed = 0; seed < 64; ++seed) {
+            DraftPolicy p(8);
+            const int base = 2 + seed % 3;
+            for (int i = 0; i < 30 + seed; ++i) p.observe(false, base, (i + seed) % base, 0, cost(base) * (1.0 + 0.01 * (seed % 7)));
+            for (int t = 2; t <= 8 && seed % 4 != 0; ++t) p.observe(false, t, (t - 1) / 2, 0, cost(t) * (0.7 + 0.05 * (seed % 5)));
+            for (int i = 0; i < 40; ++i) p.observe(true, 2 + (i + seed) % 6, (i * seed) % 6, 4 + seed % 30, cost(2 + (i + seed) % 6));
+            for (int k = 0; k <= 9; ++k)
+                for (int m : {3, 8, 20, 40}) ok = agree(p, k, m, 0, takes, two) && ok;
+        }
+        std::printf("  (lookup_sizes: %d lookups taken, %d proposals with two sizes)\n", takes, two);
+        check(ok && takes > 100, "lookup_sizes: holds choose()'s size whenever it takes the lookup (64 policies x proposals x MTP windows)");
+        DraftPolicy probe(6);   // a cheap 2-row window (MTP and lookup alike) and dear 3..5: the lookup's best is 2 rows, its full size 6 not measured
+        for (int i = 0; i < 50; ++i) probe.observe(false, 2, 1, 0, 20.0);
+        for (int t = 3; t <= 5; ++t) for (int i = 0; i < 4; ++i) probe.observe(false, t, t - 1, 0, 80.0);
+        for (int i = 0; i < 30; ++i) probe.observe(true, 2, 1, 40, 20.0);
+        const DraftPolicy::Pick pr2 = probe.choose(2, 5, 40), pr4 = probe.choose(4, 5, 40);
+        check(probe.lookup_sizes(5, 40) == ((1u << 2) | (1u << 6)) && pr2.lookup && pr2.t == 6 && pr4.lookup && pr4.t == 2,
+              "lookup_sizes: the best size, and the full size the probe takes when the best does not beat the MTP window");
+        DraftPolicy st(6);      // #1252's stale wide size: both branches of choose() take the full size, and only it is guessed
+        for (int i = 0; i < 50; ++i) st.observe(false, 4, 3, 0, cost(4));
+        for (int t = 2; t <= 6; ++t) for (int i = 0; i < 4; ++i) st.observe(false, t, t - 1, 0, cost(t));
+        for (int i = 0; i < 6; ++i) st.observe(true, 6, 5, 40, 4.0 * cost(6));
+        for (int i = 0; i < 30; ++i) st.observe(true, 4, 3, 40, cost(4));
+        bool stale6 = false, exact = true;
+        for (int i = 0; i < 400 && !stale6; ++i) {
+            const DraftPolicy::Pick k = st.choose(4, 5, 40);
+            if (k.lookup && k.t == 6) { stale6 = true; exact = st.lookup_sizes(5, 40) == (1u << 6); }
+            else st.observe(k.lookup, k.t, k.t - 1, 40, cost(k.t));
+        }
+        check(stale6 && exact, "lookup_sizes: a stale full size is the one size guessed");
+        const auto feed = [](DraftPolicy& p, int n) {
+            for (int i = 0; i < n; ++i) { p.observe(false, 1, 0, 0, 76.0); if (i % 4 == 0) p.observe(false, 3, 2, 0, 111.0); }
+        };
+        DraftPolicy y(8), y2(8);
+        y.set_learning(true);
+        y2.set_learning(true);
+        feed(y, 340);
+        feed(y2, 340);
+        unsigned g = 0;
+        for (int i = 0; i < 20; ++i) g = y.lookup_sizes(5, 3, 7);
+        const DraftPolicy::Pick f = y.choose(1, 5, 3, 7);
+        check(y.forced_rounds() == 1 && f.lookup && g == (1u << f.t) && f.t == 2 && y2.choose(1, 5, 3, 7).t == f.t,
+              "lookup_sizes: a learning stretch's forced size, not counted (the next choose() is a fresh policy's)");
+        check(y2.lookup_sizes(0, 0, 7) == (1u << 2) && y2.forced_rounds() == 1 && y2.explore_lookup(8) == 2,
+              "lookup_sizes: no proposal in a learning stretch: explore_lookup's size");
+        check(DraftPolicy(8).lookup_sizes(0, 0) == 0u && DraftPolicy(8).lookup_sizes(0, 0, 7) == 0u, "lookup_sizes: no proposal, no learning: none");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

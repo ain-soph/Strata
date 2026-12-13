@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     int fails = 0;
-    for (int nt = 1; nt <= 4; ++nt) {
+    for (int nt = 1; nt <= 8; ++nt) {
         mtl::Pipeline p = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt));
         // determinism: the same verify call three times
         {
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < C * 3; ++i) eh.add(hist2.as<float>()[i], Hd[i]);
         // fold property: a window of nt + 1 tokens (no commit) gives bitwise the same first nt outputs
         bool prefix = true;
-        if (nt < 4) {
+        if (nt < 8) {
             mtl::Pipeline p2 = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt + 1));
             std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
             std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);

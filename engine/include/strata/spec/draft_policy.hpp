@@ -201,6 +201,12 @@ public:
     /// pad_cap > 0 (learning, a deterministic proposal): a window may be longer than the proposal, up to pad_cap drafts, its extra rows filler
     /// that the verifier will most likely reject; only a learning stretch asks for one (see explore below).
     Pick choose(int t_mtp, int lookup_k, int match, int pad_cap = 0) const;
+    /// The windows a lookup proposal of `lookup_k` tokens (match length `match`) can get from choose(), whatever the MTP window it is weighed against
+    /// (that comes later), as a mask (bit t = size t): the size a learning stretch would force (pad_cap as in choose(); lookup_k == 0:
+    /// explore_lookup(pad_cap + 1)'s), else the best size (the full size when that one is stale) and the full size when it is still to be probed.
+    /// 0 = none.  Counts nothing: a guess, for the GPU-driven rounds that encode a lookup window's buffer ahead (STRATA_METAL_CHAIN,
+    /// generate.cpp); choose() still decides.
+    unsigned lookup_sizes(int lookup_k, int match, int pad_cap = 0) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
     /// The round of a window run for its size's sake (Pick::pad > 0): its time goes to the learner and the cost of that size, its outcome to no statistic.
@@ -380,6 +386,9 @@ private:
     void use_table();        // all sizes calibrated: the table (real costs) decides, fixed_ on
     int explore_size(int lookup_k, int pad_cap) const;                  // the size a learning stretch measures next, 0 = none (choose() counts it)
     int explore_next(int reach, int skip) const;                        // the smallest size 2..reach (not `skip`) that still needs rounds; counts it; 0 = none
+    int explore_peek(int reach, int skip) const;                        // the same size, not counted
+    struct LookupBest { int t = 0; double rate = 0.0; int t_full = 1; double q = 0.0; };
+    LookupBest lookup_best(int lookup_k, int match) const;              // choose()'s best lookup size by tokens per ms, and the full size
     bool explore_ok() const;                                            // a forced round counts now (fresh phase, or no state effect)
     mutable int forced_total_ = 0;                         // windows taken for their size's sake, this stretch
     mutable std::array<int, kMaxT + 1> forced_{};          // ... by size

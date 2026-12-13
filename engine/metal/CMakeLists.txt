@@ -76,6 +76,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "arena_budget_test")
     add_test(NAME arena_budget COMMAND arena_budget_test)
   endif()
+  # libcache_sweep_test: the library cache's startup sweep of ended fills' temporaries (src/libcache_sweep.h); files only, no device
+  if(t STREQUAL "libcache_sweep_test")
+    add_test(NAME libcache_sweep COMMAND libcache_sweep_test)
+  endif()
 endforeach()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of

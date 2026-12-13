@@ -4,6 +4,7 @@
 
 #include "mtl_rt.h"
 #include "resource_path.h"
+#include "libcache_sweep.h"
 
 #include <dlfcn.h>
 #include <spawn.h>
@@ -312,6 +313,9 @@ std::string libcache_dir() {
         struct stat st {};
         const bool ok = ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
         std::fprintf(stderr, "mtl: library cache %s%s\n", ok ? "in " : "off: cannot make ", p.c_str());
+        if (ok)
+            if (const int n = mtl::libcache_sweep(p); n > 0)
+                std::fprintf(stderr, "mtl: library cache: removed %d leftover temporary file%s of ended processes\n", n, n == 1 ? "" : "s");
         return ok ? p : std::string();
     }();
     return d;
@@ -388,13 +392,22 @@ void libcache_fill(std::string src, std::string path, bool fast_math) {
             std::call_once(once, [] { std::fprintf(stderr, "mtl: library cache: not filled: %s\n", libcache_compiler_check().c_str()); });
             return;
         }
+        // every file of the fill is a temporary of this process (<path>.<pid>.*, removed by libcache_sweep if the process ends first);
+        // the library appears under its key only by the rename, which is atomic in one folder: a reader sees a whole file or none
         const std::string tmp = path + "." + std::to_string((long) ::getpid()), ms = tmp + ".metal", air = tmp + ".air", lib = tmp + ".metallib";
-        { std::ofstream f(ms, std::ios::binary); f << src; }
+        std::string e;
+        {
+            std::ofstream f(ms, std::ios::binary);
+            f << src;
+            f.close();
+            if (!f) e = "cannot write " + ms;
+        }
         const double t0 = now_s();
-        std::string e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metal", "-std=metal4.1",
-                                 std::string("-fmetal-math-mode=") + (fast_math ? "fast" : "safe"), "-c", ms, "-o", air}, libcache_devdir(), nullptr);
+        if (e.empty())
+            e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metal", "-std=metal4.1",
+                         std::string("-fmetal-math-mode=") + (fast_math ? "fast" : "safe"), "-c", ms, "-o", air}, libcache_devdir(), nullptr);
         if (e.empty()) e = run_cmd({"/usr/bin/xcrun", "-sdk", "macosx", "metallib", air, "-o", lib}, libcache_devdir(), nullptr);
-        if (e.empty() && ::rename(lib.c_str(), path.c_str()) != 0) e = "rename failed";
+        if (e.empty() && ::rename(lib.c_str(), path.c_str()) != 0) e = std::string("rename failed: ") + std::strerror(errno);
         ::unlink(ms.c_str()); ::unlink(air.c_str()); ::unlink(lib.c_str());
         std::fprintf(stderr, "mtl: library cache: %s %s (%.1f s)\n", e.empty() ? "wrote" : "could not write", path.c_str(), now_s() - t0);
         if (!e.empty()) std::fprintf(stderr, "mtl: library cache: %s\n", e.c_str());

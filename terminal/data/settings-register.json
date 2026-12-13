@@ -42445,6 +42445,393 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_CHAIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/metal_chain/host.inc",
+     "line": 42,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/metal_chain/host.inc",
+     "line": 52,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/metal_chain/cli_begin.inc",
+     "line": 14,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/metal_chain/tables.inc",
+     "line": 8,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/metal_chain/serve_begin.inc",
+     "line": 17,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "31c27f692c",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "ain-soph/metal",
+   "note": "=1: GPU-driven decode rounds (one command buffer a round: verify window, accept / stop / QSA tail undo / PLE history on the GPU, the MTP draft round, the next round's inputs). Off by default. MTP requests, greedy or sampled / penalised / biased (P2); windows of 1..8 rows by the host's rule (P1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_AHEAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 656,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "80fa7572cd",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "rollback",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds (P1): a lookup window wider than the MTP's that the draft policy may pick is encoded after the round's outputs, ahead of its drafts (default on); =0 encodes it at the submit as before (A/B and rollback).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_ALT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/metal_chain/serve_begin.inc",
+     "line": 20,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "80fa7572cd",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds, bench hook (P1): =1 makes a request with an odd max_new decode on the host path, so one server interleaves the chain and host arms request by request.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_DRAIN_S",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 663,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "dbb5b4211c",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds: deadline in seconds for draining a round's command buffer at the chain's end or on a failure (default 30); past it the engine prints ERR and exits so the server restarts it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_FAULT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 664,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "Test hook of the GPU-driven rounds: <gather|fold|hang>:<n>[:<marker file>|:<ms>] makes the n-th round fail that way (gather: a PLE read, fold: the round's buffer, hang: a wait nobody signals, or one signalled <ms> later; with a marker file: once, while the file is absent).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_K4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 654,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "80fa7572cd",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "rollback",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds (P1): the K4 draft gates with the draft layer's MoE - a round's later draft steps stop at the first draft below the round's min-p (default on since P1's measurement, +0.1..1.0% a prompt); =0 off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_NOGATE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 658,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "80fa7572cd",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds, bench hook (P1): =1 rounds commit without their go wait (measures the STOP gate's cost; a STOP cannot drop a round). Measurement only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_PENCNT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 650,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "31c27f692c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "31c27f692c",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds (P2): a penalised head counts its penalty history with a token count table from this many penalty rows (default 64, D3 samp_pen_bench 12-06); 0 = never (the scan), 1 = always. Bitwise the same tokens.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_PROF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 1021,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "dbb5b4211c",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds: per-round timing lines on stderr (measurement only).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_PUB_S",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 662,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "dbb5b4211c",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds: deadline in seconds for a round's published results (default 60); past it the request ends with an error.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CHAIN_T1FOLD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 652,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "80fa7572cd",
+   "last_date": "2026-12-13",
+   "status": "rollback",
+   "owner": "ain-soph/metal",
+   "note": "GPU-driven rounds: a one-row round folds its GDN commit at the round's end, behind the host's go (default on; a STOP can drop such a round); =0 commits a one-row round inside its step (the earlier way; such a round cannot be dropped).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CLASS_WASTE",
    "backends": [
     "metal"
@@ -42677,6 +43064,72 @@
    "status": "research",
    "owner": "q4-metal",
    "note": "Test hook: 1 makes every Metal library that includes <MetalPerformancePrimitives/...> fail to compile, as on a Mac below macOS 26 (engine/metal/src/mtl_rt.mm compile_try); with Control's pre-26 settings (STRATA_METAL_PROMPT=window, STRATA_METAL_PROMPT_GEMM=0, COOP_K4=0) the engine must still run (test_mac_pre26_metal_env).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ENC_CHECK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2155,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a3be16fb16",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "a3be16fb16",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "=1: every cached window is encoded afresh at its new position and compared with the patched dispatch list (pos_patch); a difference stops the engine. Check only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ENC_CHECK_QUIET",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2092,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a3be16fb16",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "a3be16fb16",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "With STRATA_METAL_ENC_CHECK=1: no line for the windows that match.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43905,6 +44358,39 @@
    "status": "research",
    "owner": "q4-metal",
    "note": "Dev tool, only in a build with -DSTRATA_METAL_DEV_TOOLS=ON (a release binary does not contain it): STRATA_METAL_NANSCAN=T runs the decode window of T tokens as prefixes and prints the first barrier group that makes a NaN or Inf (engine/metal/tools/NANSCAN.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NAN_AT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window_chain.inc",
+     "line": 604,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dbb5b4211c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "dbb5b4211c",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "ain-soph/metal",
+   "note": "Test hook: inject a NaN into the window at this position (<pos>[:all]) to exercise the nonfinite guard.",
    "retire_after": "",
    "retired_in": ""
   },

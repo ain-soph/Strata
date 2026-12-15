@@ -22,6 +22,7 @@
 #include "geo.h"
 #include "pos_slots.h"
 #include "chain_ring.h"
+#include "chain_dg.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
@@ -33,6 +34,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
+#include "strata/program/metal_chain.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -3459,7 +3461,6 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
                  gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
                  dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
-    if (const char* e = std::getenv("STRATA_METAL_CHAIN"); e != nullptr && std::string(e) == "1") gr_prewarm();
     return true;
 }
 

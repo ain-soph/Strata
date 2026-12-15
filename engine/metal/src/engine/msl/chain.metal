@@ -1,53 +1,69 @@
-// metal/src/engine/msl/chain.metal - the GPU-driven decode round (qwen4-fused step 1, STRATA_METAL_CHAIN=1; window.cpp
-// "GPU-driven rounds").  One command buffer runs a whole round: the verify window, then these small steps that the host did
-// between command buffers before, then the MTP draft and the GDN fold of the kept rows.  Each step is the host's integer
-// rule or a copy, so every value is the host path's bit for bit:
+// metal/src/engine/msl/chain.metal - the GPU-driven decode round (STRATA_METAL_CHAIN=1; window.cpp "GPU-driven rounds").  One command
+// buffer runs a whole round: the window's rows put together, the verify window, then these small steps that the host did between
+// command buffers before, the MTP draft round, the next round's inputs, and (behind the host's go) the commit of the kept rows.  Each
+// step is the host's integer rule or a copy, so every value is the host path's bit for bit:
 //
+//   chain_win        the round's window rows: row 0 the last round's output out[a], row t its draft t - 1, or the rows the host put
+//                    in the round's GrLim slot (a lookup window, a lookup chain's tail, a learning stretch's forced rows) by a mask
 //   chain_accept     the accepted count a (window[a + 1] == out[a], first mismatch stops) bounded as serve_stop_bound /
-//                    serve_hold_remaining do; the outputs copied out of tokout (the draft's head overwrites it); the
-//                    draft's and the fold's position arguments; the host ring (a, outputs)
-//   chain_ids        the draft's dense-attention cell lists (Window::mtp_encode wrote them on the host)
-//   chain_undo       one QSA layer's indexer tail: the rejected rows' replaced keys put back, last row first (Window::commit)
-//   chain_ple_hist   the PLE history: the kept rows' normalized values shifted in (Window::commit)
+//                    serve_hold_remaining do; the outputs copied out of tokout (the draft's head overwrites it); the draft steps'
+//                    and the fold's position arguments; the host ring (a, outputs)
+//   chain_ids        the draft steps' dense-attention cell lists (Window::mtp_encode wrote them on the host)
 //   chain_rowcopy    the residual row a (draft 0's input) to a fixed place
 //   chain_mark       draft j's token and probability to the host ring
-//   chain_next       the next round's window tokens (out[a], draft 0, draft 1), its first cell and every per-size argument
+//   chain_dgate      (K4) draft step j runs only while the drafts before it are at or above the round's min-p: its dispatches'
+//                    indirect grids are its own or zero
+//   chain_next       the next round's draft rows and every per-size argument of the next round
+//   chain_gate       after the host's go event: the rows the round keeps (a + 1, or none when the host drops the round for a STOP
+//                    that came before it took the round's outputs) and the fold's grid (zero when dropped)
+//   chain_undo       one QSA layer's indexer tail: the rows the round does not keep put back, last row first (Window::commit)
+//   chain_ple_hist   the PLE history: the kept rows' normalized values shifted in (Window::commit)
 //
-// ctl layout (bytes; the constant-bound argument structs on 256-byte slots, window.cpp CS_*): see the CS_ / ST_ values.
-// The host never writes ctl while a round is in flight (gr_begin writes it with nothing in flight); its per-round inputs
-// go to `lim` (GrLim, one 256-byte slot per round & 3, written before that round's buffer is committed and only read
-// here) and the request's end tokens to `eos` (written at the chain's start).  The host reads the ring only after the
-// round's publish event (encodeSignalEvent after chain_accept and after each chain_mark), the Metal synchronization point
-// for shared memory written by commands before it; the tags stay as a check.
+// ctl layout (bytes; the constant-bound argument structs on 256-byte slots): the CS_ / ST_ values below, = window.cpp's and
+// runs/chain-ext-20261205/p1/INTERFACES.md.  The host never writes ctl while a round is in flight (gr_begin writes it with nothing
+// in flight); its per-round inputs go to `lim` (GrLim, one 256-byte slot per round & 3, written before that round's buffer is
+// committed and only read here, but for `drop`, written before the go event that this round waits for), and the request's end
+// tokens to `eos` (written at the chain's start).  The host reads the ring only after the round's publish event (encodeSignalEvent
+// after chain_accept and after each chain_mark), the Metal synchronization point for shared memory written by commands before it;
+// the tags stay as a check.
 //
-// Token ids that index a table (the embedding rows the next steps read) are clamped to [0, n_vocab): an all-NaN logits
-// row leaves argmax at 0x7fffffff (sample.metal), and a draft from such a row is the same.  A clamped draft is only a
-// draft (the verify window judges it); the clamped output of a non-finite window is never emitted (#879: the host ends the
-// request on the published mask, as the host path does).  The ring carries the raw outputs, as the host path sees them.
+// Token ids that index a table (the embedding rows the next steps read) are clamped to [0, n_vocab): an all-NaN logits row leaves
+// argmax at 0x7fffffff (sample.metal), and a draft from such a row is the same.  A clamped draft is only a draft (the verify window
+// judges it); the clamped output of a non-finite window is never emitted (#879: the host ends the request on the published mask, as
+// the host path does).  The ring carries the raw outputs, as the host path sees them.
 #include <metal_stdlib>
 using namespace metal;
 
 struct QsaArgs { uint pos0, pos_base, max_cells, n_tok; float eps; };
 struct GdnArgs { uint h_k, h_v, channels, commit; float eps; uint plane; };
 
-constant uint CS_QA = 0;       // + 256 (T - 1): the window's QsaArgs, T = 1..3
-constant uint CS_QM = 768;     // the window's merge QsaArgs (n_tok = MAXT, the plane stride)
-constant uint CS_GRID = 1024;  // + 16 (T - 1): qsa_score's indirect grid, T rows (pos_slots.h score_grid_table 0)
-constant uint CS_GRID1 = 1152; // + 16 (T - 1): qsa_score_t's, one row (table 1)
-constant uint CS_MC = 1280;    // + 256 (n - 1): the draft's catch-up QsaArgs, n = 1, 2
-constant uint CS_MA = 1792;    // draft 0 (cell p + a), CS_MA + 256: its merge
-constant uint CS_MS = 2304;    // draft 1 (cell p + a + 1), CS_MS + 256: its merge
-constant uint CS_GDN = 2816;   // the fold's GdnArgs
-constant uint CS_ST = 3072;    // the state words below (uint index from CS_ST)
-constant uint ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 5, ST_OUT = 6, ST_TOKA = 9, ST_MAXC = 32, ST_EPS = 33,
-              ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39, ST_GEN = 40;
-constant uint RING_WORDS = 16;   // per round slot (round & 3): 0 a, 1..3 outputs, 4/5 draft 0 token/prob, 6/7 draft 1, 8 next p,
-                                 // 9 the non-finite row mask of the verify window's logits
-// the host's per-round inputs (window.cpp GrLim; 256 bytes a slot, slot = round & 3).  rem_free / rem_hold: the host's
-// max_new - produced and min(max_new, hold_n) - produced, clamped to +-2^30 (only compared with counts <= 3);
-// hold_id: the hold token when it fits 31 bits, else 0xffffffff (no output can equal it, as no int64 compare would)
-// gen: the host's generation of the chain (a new request or a slot change adds one); every ring word carries it with the round
-struct GrLim { uint bound, hold; int rem_free, rem_hold; uint hold_id, n_eos; int nan_row; uint nan_all; uint gen; };
+constant uint MAXT = 8, MAXD = MAXT - 1;   // window rows, draft steps
+constant uint CS_QA = 0;       // + 256 (T - 1): the window's QsaArgs, T = 1..MAXT
+constant uint CS_QM = 2048;    // the window's merge QsaArgs (n_tok = MAXT, the plane stride)
+constant uint CS_GRID = 2304;  // + 16 (T - 1): qsa_score's indirect grid, T rows (pos_slots.h score_grid_table 0)
+constant uint CS_GRID1 = 2432; // + 16 (T - 1): qsa_score_t's, one row (table 1)
+constant uint CS_MC = 2560;    // + 256 (n - 1): the draft's catch-up QsaArgs, n = 1..MAXD rows
+constant uint CS_MD = 4352;    // + 512 j: draft step j's QsaArgs (cell p + a + j), + 256 its merge; j = 0..MAXD-1
+constant uint CS_GDN = 7936;   // the fold's GdnArgs
+constant uint CS_ST = 8192;    // the state words below (uint index from CS_ST); words ST_P2.. and bytes CS_P2.. are P2's
+constant uint ST_P = 0, ST_ROUND = 1, ST_W = 2, ST_A = 10, ST_OUT = 11, ST_TOKA = 19, ST_D = 20, ST_NS = 27, ST_DRUN = 28,
+              ST_KEEP = 29, ST_MAXC = 32, ST_EPS = 33, ST_HK = 34, ST_HV = 35, ST_CH = 36, ST_MAXT = 37, ST_NEXTP = 38, ST_NV = 39,
+              ST_GEN = 40;
+constant uint RING_WORDS = 32;   // per round slot (round & 3): 0 a, 1..8 outputs, 9 the non-finite row mask of the verify window's logits,
+                                 // 10 next p, 11 + 2j / 12 + 2j draft j's token / probability (j < 7), 25 the draft steps run (K4)
+constant uint RW_A = 0, RW_OUT = 1, RW_NF = 9, RW_NEXTP = 10, RW_D = 11, RW_DRUN = 25;
+// the host's per-round inputs (window.cpp GrLimDev; 256 bytes a slot, slot = round & 3).  rem_free / rem_hold: the host's
+// max_new - produced and min(max_new, hold_n) - produced, clamped to +-2^30 (only compared with counts <= MAXT); hold_id: the hold
+// token when it fits 31 bits, else 0xffffffff (no output can equal it, as no int64 compare would); gen: the host's generation of the
+// chain (a new request or a slot change adds one), every ring word carries it with the round.  mask: bit t, row t of the window is
+// hw[t] (else row 0 = out[a] of the round before, row t = its draft t - 1).  k4: the draft steps after the first stop at the first
+// draft below k4_minp (the host sets it when the next window's rule is min-p alone).  drop: 1 = the host drops the round (written
+// before the go event, read after it).  Words 32..63 are P2's.
+struct GrLim {
+    uint bound, hold; int rem_free, rem_hold; uint hold_id, n_eos; int nan_row; uint nan_all; uint gen;
+    uint mask, k4; float k4_minp; uint drop, r13, r14, r15;
+    uint hw[8];
+};
 
 static inline device uint* stw(device uchar* ctl) { return (device uint*) (ctl + CS_ST); }
 constant uint LIM_SLOT = 256;    // glim_'s slot stride (bytes): a slot per round & 3
@@ -63,7 +79,7 @@ static inline void put_qa(device uchar* ctl, uint off, uint pos, uint n) {
     q->n_tok = n;
     q->eps = as_type<float>(st[ST_EPS]);
 }
-// a ring word: the round's tag (round + 1, low 24 bits) and the chain's generation (low 8 bits) above the value (window.cpp ring_check)
+// a ring word: the round's tag (round + 1, low 24 bits) and the chain's generation (low 8 bits) above the value (chain_ring.h)
 static inline void ring_put(device ulong* ring, device const uint* st, uint round, uint k, uint v) {
     const uint tag = (((round + 1u) & 0xFFFFFFu) << 8) | (st[ST_GEN] & 0xFFu);
     ring[(round & 3u) * RING_WORDS + k] = (ulong(tag) << 32) | ulong(v);
@@ -71,7 +87,16 @@ static inline void ring_put(device ulong* ring, device const uint* st, uint roun
 // a token id that indexes a table: [0, n_vocab) or 0
 static inline uint tok_ok(device const uint* st, int y) { return (y >= 0 && uint(y) < st[ST_NV]) ? uint(y) : 0u; }
 
-struct AccArgs { uint T; };
+// one thread: the round's window rows (the round's first step; chain_accept reads them, the embedding rows are made from them)
+kernel void chain_win(device uchar* ctl [[buffer(0)]], device const GrLim* lims [[buffer(1)]], ushort tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0) return;
+    device uint* st = stw(ctl);
+    device const GrLim& L = lim_of(lims, st[ST_ROUND]);
+    st[ST_W] = (L.mask & 1u) ? L.hw[0] : st[ST_TOKA];
+    for (uint t = 1; t < MAXT; ++t) st[ST_W + t] = ((L.mask >> t) & 1u) ? L.hw[t] : st[ST_D + t - 1];
+}
+
+struct AccArgs { uint T, drun0; };   // drun0: the draft steps that run unless chain_dgate stops them (1 with K4, else all)
 
 // one threadgroup of 32; thread 0.  nf: the window's rows' non-finite flags (argmax_final#nf)
 kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* tokout [[buffer(1)]], device ulong* ring [[buffer(2)]],
@@ -79,15 +104,15 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
                          device const uint* nf [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
     device uint* st = stw(ctl);
-    const uint T = aa.T;
+    const uint T = min(aa.T, MAXT);
     const uint p = st[ST_P], round = st[ST_ROUND];
     device const GrLim& L = lim_of(lims, round);
-    st[ST_GEN] = L.gen;   // (the round's ring words carry it: chain_accept runs first in a round)
-    int out[3] = {0, 0, 0};
+    st[ST_GEN] = L.gen;   // (the round's ring words carry it: chain_accept writes the round's first ones)
+    int out[MAXT];
     uint mask = 0;
-    for (uint t = 0; t < T && t < 3u; ++t) {
-        out[t] = tokout[t];
-        if (nf[t] != 0u) mask |= 1u << t;
+    for (uint t = 0; t < MAXT; ++t) {
+        out[t] = t < T ? tokout[t] : 0;
+        if (t < T && nf[t] != 0u) mask |= 1u << t;
     }
     uint a = 0;
     while (a + 1 < T && st[ST_W + a + 1] == uint(out[a])) ++a;
@@ -108,13 +133,15 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
         a = uint(max(n, 1) - 1);
     }
     st[ST_A] = a;
-    for (uint t = 0; t < 3u; ++t) st[ST_OUT + t] = tok_ok(st, out[t]);
+    st[ST_KEEP] = a + 1u;   // (chain_gate sets it again behind the host's go)
+    st[ST_DRUN] = aa.drun0;   // (K4: draft step 0 always runs, chain_dgate counts the others)
+    for (uint t = 0; t < MAXT; ++t) st[ST_OUT + t] = tok_ok(st, out[t]);
     st[ST_TOKA] = tok_ok(st, out[a]);
-    const uint maxt = st[ST_MAXT];
-    put_qa(ctl, CS_MA, p + a, 1u);
-    put_qa(ctl, CS_MA + 256u, p + a, maxt);
-    put_qa(ctl, CS_MS, p + a + 1u, 1u);
-    put_qa(ctl, CS_MS + 256u, p + a + 1u, maxt);
+    const uint maxt = st[ST_MAXT], ns = st[ST_NS];
+    for (uint j = 0; j < ns && j < MAXD; ++j) {
+        put_qa(ctl, CS_MD + 512u * j, p + a + j, 1u);
+        put_qa(ctl, CS_MD + 512u * j + 256u, p + a + j, maxt);
+    }
     device GdnArgs* g = (device GdnArgs*) (ctl + CS_GDN);
     g->h_k = st[ST_HK];
     g->h_v = st[ST_HV];
@@ -122,13 +149,13 @@ kernel void chain_accept(device uchar* ctl [[buffer(0)]], device const int* toko
     g->commit = 0x100u | (a + 1u);
     g->eps = as_type<float>(st[ST_EPS]);
     g->plane = 0u;
-    for (uint t = 0; t < 3u; ++t) ring_put(ring, st, round, 1u + t, uint(out[t]));
-    ring_put(ring, st, round, 9u, mask);
-    ring_put(ring, st, round, 0u, a);
+    for (uint t = 0; t < MAXT; ++t) ring_put(ring, st, round, RW_OUT + t, uint(out[t]));
+    ring_put(ring, st, round, RW_NF, mask);
+    ring_put(ring, st, round, RW_A, a);
 }
 
 struct IdsArgs { uint bud, span; };
-// grid (ceil(bud / 256), 2) x 256: slot s (stride bud) lists the cells first .. c, c = p + a + s, first = max(0, c - span)
+// grid (ceil(bud / 256), draft steps) x 256: slot s (stride bud) lists the cells first .. c, c = p + a + s, first = max(0, c - span)
 kernel void chain_ids(device uchar* ctl [[buffer(0)]], device int* ids [[buffer(1)]], constant IdsArgs& ia [[buffer(2)]],
                       uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     device const uint* st = stw(ctl);
@@ -136,30 +163,6 @@ kernel void chain_ids(device uchar* ctl [[buffer(0)]], device int* ids [[buffer(
     const uint first = c > ia.span ? c - ia.span : 0u;
     const uint i = tg.x * 256u + uint(tid);
     if (first + i <= c && i < ia.bud) ids[s * ia.bud + i] = int(first + i);
-}
-
-struct UndoArgs { uint T, id; };
-// grid ceil(id / 256) x 256: one QSA layer's tail ring (4 rows of `id` floats, row = cell % 4); undo = that layer's MAXT rows
-kernel void chain_undo(device uchar* ctl [[buffer(0)]], device float* tail [[buffer(1)]], device const float* undo [[buffer(2)]],
-                       constant UndoArgs& ua [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
-    if (gid >= ua.id) return;
-    device const uint* st = stw(ctl);
-    const uint p = st[ST_P], a = st[ST_A];
-    for (int t = int(ua.T) - 1; t > int(a); --t) tail[((p + uint(t)) & 3u) * ua.id + gid] = undo[uint(t) * ua.id + gid];
-}
-
-struct HistArgs { uint hist, width; };
-// grid ceil(width / 256) x 256: column c of the PLE history ([width][hist], row-fastest) takes rows 0..a of normW
-kernel void chain_ple_hist(device uchar* ctl [[buffer(0)]], device float* hist [[buffer(1)]], device const float* normw [[buffer(2)]],
-                           constant HistArgs& ha [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
-    if (gid >= ha.width) return;
-    device const uint* st = stw(ctl);
-    const uint a = st[ST_A];
-    device float* col = hist + (ulong) gid * ha.hist;
-    for (uint t = 0; t <= a; ++t) {
-        for (uint r = 0; r + 1 < ha.hist; ++r) col[r] = col[r + 1];
-        col[ha.hist - 1] = normw[(ulong) t * ha.width + gid];
-    }
 }
 
 struct RowArgs { uint n; };
@@ -172,26 +175,49 @@ kernel void chain_rowcopy(device uchar* ctl [[buffer(0)]], device const float* s
 }
 
 struct MarkArgs { uint j; };
-// one thread: draft j's token and probability to the host ring
+// one thread: draft j's token and probability to the host ring (a step chain_dgate skipped leaves its words alone: the host knows
+// from the steps-run word, written by every chain_dgate, and asks for draft j only when the rule needs it, which means it ran)
 kernel void chain_mark(device uchar* ctl [[buffer(0)]], device const int* dout [[buffer(1)]], device const float* dprob [[buffer(2)]],
                        device ulong* ring [[buffer(3)]], constant MarkArgs& ma [[buffer(4)]], ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
     device const uint* st = stw(ctl);
+    if (ma.j >= st[ST_DRUN]) return;
     const uint round = st[ST_ROUND];
-    ring_put(ring, st, round, 4u + 2u * ma.j, tok_ok(st, dout[ma.j]));
-    ring_put(ring, st, round, 5u + 2u * ma.j, as_type<uint>(dprob[ma.j]));
+    ring_put(ring, st, round, RW_D + 2u * ma.j, tok_ok(st, dout[ma.j]));
+    ring_put(ring, st, round, RW_D + 1u + 2u * ma.j, as_type<uint>(dprob[ma.j]));
 }
 
-// one thread: the next round's inputs - every window size's, the host picks the size
+// grid control (window.cpp gdg_): slot k = an indirect grid (uint4: threadgroups x, y, z, pad); tmpl = the same grids as encoded.
+// K4: one thread group of 32 before draft step j (j >= 1): the step runs (its slots [first, first + count) take their encoded grids)
+// while every draft before it ran and is at or above the round's min-p; else its grids are zero (an empty dispatch) and so are the
+// next steps' (chain_dgate j + 1 finds the count short).  The steps-run word goes to the ring.
+// The step's own indirect dispatches (the draft layer's MoE gate-up / down, grids in the routing plan that the step's moe_route
+// writes): a stopped step's moe_route does not run, so the plan's grids (word offsets ind[0..nind)) are zeroed here instead.
+struct DgArgs { uint j, first, count, nind, ind0, ind1; };
+kernel void chain_dgate(device uchar* ctl [[buffer(0)]], device const GrLim* lims [[buffer(1)]], device const float* dprob [[buffer(2)]],
+                        device uint4* grids [[buffer(3)]], device const uint4* tmpl [[buffer(4)]], device ulong* ring [[buffer(5)]],
+                        constant DgArgs& da [[buffer(6)]], device uint* plan [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
+    device uint* st = stw(ctl);
+    device const GrLim& L = lim_of(lims, st[ST_ROUND]);
+    const bool run = st[ST_DRUN] == da.j && !(L.k4 != 0u && dprob[da.j - 1u] < L.k4_minp);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint k = tid; k < da.count; k += 32u) grids[da.first + k] = run ? tmpl[da.first + k] : uint4(0u);
+    if (!run && tid < 3u * da.nind) plan[(tid < 3u ? da.ind0 : da.ind1) + tid % 3u] = 0u;
+    if (tid == 0) {
+        if (run) st[ST_DRUN] = da.j + 1u;
+        ring_put(ring, st, st[ST_ROUND], RW_DRUN, run ? da.j + 1u : st[ST_DRUN]);
+    }
+}
+
+// one thread: the next round's inputs - the drafts that its rows may take, every window size's position arguments (the host picks the
+// size)
 kernel void chain_next(device uchar* ctl [[buffer(0)]], device const int* dout [[buffer(1)]], device ulong* ring [[buffer(2)]],
                        ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
     device uint* st = stw(ctl);
     const uint p = st[ST_P] + st[ST_A] + 1u, round = st[ST_ROUND];
-    st[ST_W + 0] = st[ST_TOKA];
-    st[ST_W + 1] = tok_ok(st, dout[0]);
-    st[ST_W + 2] = tok_ok(st, dout[1]);
-    for (uint T = 1; T <= 3u; ++T) {
+    for (uint j = 0; j < MAXD; ++j) st[ST_D + j] = j < st[ST_DRUN] ? tok_ok(st, dout[j]) : 0u;
+    for (uint T = 1; T <= MAXT; ++T) {
         put_qa(ctl, CS_QA + 256u * (T - 1u), p, T);
         device uint* g = (device uint*) (ctl + CS_GRID + 16u * (T - 1u));
         device uint* g1 = (device uint*) (ctl + CS_GRID1 + 16u * (T - 1u));
@@ -201,12 +227,51 @@ kernel void chain_next(device uchar* ctl [[buffer(0)]], device const int* dout [
         g[2] = g1[2] = 1u;
     }
     put_qa(ctl, CS_QM, p, st[ST_MAXT]);
-    put_qa(ctl, CS_MC, p, 1u);
-    put_qa(ctl, CS_MC + 256u, p, 2u);
+    for (uint n = 1; n <= MAXD; ++n) put_qa(ctl, CS_MC + 256u * (n - 1u), p, n);
     st[ST_P] = p;
     st[ST_NEXTP] = p;
     st[ST_ROUND] = round + 1u;
-    ring_put(ring, st, round, 8u, p);
+    ring_put(ring, st, round, RW_NEXTP, p);
+}
+
+// one thread group of 32, behind the host's go event (the round's second wait): the rows the round keeps - a + 1, or none when the
+// host dropped it (GrLim drop) - and the fold's grids (slots [first, first + count), zero when dropped).  Reads the round's GrLim
+// through the round chain_next left: ST_ROUND - 1.
+struct GateArgs { uint first, count; };
+kernel void chain_gate(device uchar* ctl [[buffer(0)]], device const GrLim* lims [[buffer(1)]], device uint4* grids [[buffer(2)]],
+                       device const uint4* tmpl [[buffer(3)]], constant GateArgs& ga [[buffer(4)]], ushort tid [[thread_index_in_threadgroup]]) {
+    device uint* st = stw(ctl);
+    device const GrLim& L = lim_of(lims, st[ST_ROUND] - 1u);
+    const bool drop = L.drop != 0u;
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint k = tid; k < ga.count; k += 32u) grids[ga.first + k] = drop ? uint4(0u) : tmpl[ga.first + k];
+    if (tid == 0) st[ST_KEEP] = drop ? 0u : st[ST_A] + 1u;
+}
+
+struct UndoArgs { uint T, id; };
+// grid ceil(id / 256) x 256: one QSA layer's tail ring (4 rows of `id` floats, row = cell % 4); undo = that layer's MAXT rows.  The
+// rows the round does not keep, last first: with T > 4 two rows share a ring row, and the older value is the one left.  p is the
+// round's (chain_next has moved ST_P on: the round's own is ST_NEXTP - a - 1, kept in st[ST_P] - st[ST_A] - 1)
+kernel void chain_undo(device uchar* ctl [[buffer(0)]], device float* tail [[buffer(1)]], device const float* undo [[buffer(2)]],
+                       constant UndoArgs& ua [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= ua.id) return;
+    device const uint* st = stw(ctl);
+    const uint p = st[ST_P] - st[ST_A] - 1u, keep = st[ST_KEEP];
+    for (int t = int(ua.T) - 1; t >= int(keep); --t) tail[((p + uint(t)) & 3u) * ua.id + gid] = undo[uint(t) * ua.id + gid];
+}
+
+struct HistArgs { uint hist, width; };
+// grid ceil(width / 256) x 256: column c of the PLE history ([width][hist], row-fastest) takes the kept rows of normW
+kernel void chain_ple_hist(device uchar* ctl [[buffer(0)]], device float* hist [[buffer(1)]], device const float* normw [[buffer(2)]],
+                           constant HistArgs& ha [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= ha.width) return;
+    device const uint* st = stw(ctl);
+    const uint keep = st[ST_KEEP];
+    device float* col = hist + (ulong) gid * ha.hist;
+    for (uint t = 0; t < keep; ++t) {
+        for (uint r = 0; r + 1 < ha.hist; ++r) col[r] = col[r + 1];
+        col[ha.hist - 1] = normw[(ulong) t * ha.width + gid];
+    }
 }
 
 struct IotaArgs { uint bud, rows; };

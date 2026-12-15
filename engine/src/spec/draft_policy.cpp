@@ -599,17 +599,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         }
     }
     const double base = mtp_tokens(p.t) / cost_ms(p.t);
-    const double q = lookup_rate(match);
-    double e = 1.0, qi = 1.0, best = 0.0;
-    int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
-        qi *= q;
-        e += qi;
-        if (!allowed(k + 1)) continue;
-        const double r = e / cost_ms(k + 1);
-        if (r > best) { best = r; best_t = k + 1; }
-    }
-    const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+    const LookupBest lb = lookup_best(lookup_k, match);
+    const double q = lb.q, best = lb.rate;
+    const int best_t = lb.t, t_full = lb.t_full;
     const bool need_probe = !fixed_ && t_full > 1 &&
                             (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full));
     if (best_t > 0 && best > base * (1.0 + margin_)) {
@@ -628,21 +620,59 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     return p;
 }
 
+DraftPolicy::LookupBest DraftPolicy::lookup_best(int lookup_k, int match) const {
+    LookupBest b;
+    b.q = lookup_rate(match);
+    double e = 1.0, qi = 1.0;
+    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+        qi *= b.q;
+        e += qi;
+        if (!allowed(k + 1)) continue;
+        const double r = e / cost_ms(k + 1);
+        if (r > b.rate) { b.rate = r; b.t = k + 1; }
+    }
+    b.t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+    return b;
+}
+
+unsigned DraftPolicy::lookup_sizes(int lookup_k, int match, int pad_cap) const {
+    if (learning_ && !fixed_) {   // (choose's explore_size, explore_lookup's reach)
+        const int s = explore_peek(lookup_k > 0 ? std::max(lookup_k, pad_cap) + 1 : pad_cap + 1, 0);
+        if (s > 0) return 1u << s;
+    }
+    if (lookup_k <= 0) return 0u;
+    const LookupBest lb = lookup_best(lookup_k, match);
+    const bool need_probe = !fixed_ && lb.t_full > 1 &&
+                            (cost_n_[bk_][lb.t_full] - delayed_n_[bk_][lb.t_full] + tried_[bk_][lb.t_full] < kProbes || stale(lb.t_full));
+    unsigned m = 0u;
+    if (lb.t > 0) m |= 1u << (lb.t < lb.t_full && lb.q >= 0.85 && need_probe ? lb.t_full : lb.t);   // (it beats the MTP window)
+    if (need_probe && lb.q >= 0.85)
+        m |= 1u << lb.t_full;   // (it does not: the full size's probe)
+    return m;
+}
+
 bool DraftPolicy::explore_ok() const {
     const double age = busy_age_ < 0.0 ? 0.0 : busy_age_;
     if (age <= CostLearner::kFreshS) return true;     // a fresh round: it counts on every machine
     return learner_.state_known(bk_, 20) && !learner_.state_effect(bk_, 20);   // a late round counts only where the stretch has shown no state effect
 }
 
-int DraftPolicy::explore_next(int reach, int skip) const {
+int DraftPolicy::explore_peek(int reach, int skip) const {
     if (learner_.rounds() + learner_.late_rounds() < kExploreAfter || forced_total_ >= kExploreBudget || !explore_ok()) return 0;
     for (int s = 2; s <= std::min(reach, max_t_); ++s) {
         if (s == skip || !allowed(s) || forced_[(size_t) s] >= kExplorePerSize || learner_.usable(bk_, s, 20) >= kExploreN) continue;
-        ++forced_[(size_t) s];
-        ++forced_total_;
         return s;
     }
     return 0;
+}
+
+int DraftPolicy::explore_next(int reach, int skip) const {
+    const int s = explore_peek(reach, skip);
+    if (s > 0) {
+        ++forced_[(size_t) s];
+        ++forced_total_;
+    }
+    return s;
 }
 
 int DraftPolicy::explore_size(int lookup_k, int pad_cap) const {

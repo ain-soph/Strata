@@ -274,6 +274,15 @@ if(STRATA_METAL_DEV_TOOLS)
 endif()
 
 add_executable(strata ${S}/program/generate.cpp)
+# the engine's commit for the GPU-driven rounds' draft-costs key (generate.cpp chain_costs_key_part): a header written at every build
+# when the commit changed (a configure-time value stayed at the configure's commit through later rebuilds)
+set(STRATA_GIT_REV_H ${CMAKE_CURRENT_BINARY_DIR}/rev/strata_git_rev.h)
+add_custom_target(strata_git_rev
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${STRATA_GIT_REV_H} -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/git_rev.cmake
+  BYPRODUCTS ${STRATA_GIT_REV_H} VERBATIM)
+add_dependencies(strata strata_git_rev)
+target_include_directories(strata PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/rev)
+target_compile_definitions(strata PRIVATE STRATA_GIT_REV_HEADER=1)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
 # The hy4-flash family switch in generate.cpp is build-guarded; defining this takes it off the refusal path and onto
 # src/hy4flash_gguf/serve.cpp's request loop (opt-in: -DSTRATA_BUILD_HY4_FLASH_METAL=ON).  `strata --families` stays silent about

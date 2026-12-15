@@ -18701,6 +18701,9 @@ int main(int argc, char** argv) {
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+#if defined(STRATA_GPU_METAL)   // STRATA_METAL_CHAIN=1: the round lists of every window size built now, not in a request
+        if (use_mtp && !use_df2 && S_mtp_wide >= 2 && chain_env_on()) strata::metal_engine::chain_prewarm(std::min(S_mtp_wide, strata::metal_engine::kChainMaxT) - 1);
+#endif
         static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
             static const bool shadow_on = [] {
                 const char* e = std::getenv("STRATA_SUFFIX_SHADOW");
@@ -18757,8 +18760,10 @@ int main(int argc, char** argv) {
             if (cf.cpu_share >= 0.0) strata::prefill::Prefill::fix_cpu_share(cf.cpu_share);
             if (dc_pcie_ok && cf.pcie_frac >= 0.0) fix_pcie_share(cf.pcie_frac);
         };
+        std::string dc_key_extra;   // (STRATA_METAL_CHAIN=1: the rounds' own table, metal_chain/tables.inc)
+        auto dc_init = [&] {
         if (!o.draft_costs.empty() && !policy.fixed()) {
-            dc_key = draft_costs_key(argc, argv, o.draft_costs_key, spec_cost);
+            dc_key = draft_costs_key(argc, argv, o.draft_costs_key, spec_cost) + dc_key_extra;
             strata::spec::CostFile cf;
             std::string why;
             // a machine with no table (a new engine, driver, model or setting discards the file) builds one from the rounds of its normal requests, with live
@@ -18820,6 +18825,9 @@ int main(int argc, char** argv) {
                                      "%lld timed rounds and used from then on\n", o.draft_costs.c_str(), why.c_str(), (long long) kDraftCostRounds);
             }
         }
+        };
+        dc_init();
+        #include "metal_chain/tables.inc"   // STRATA_METAL_CHAIN=1 with --draft-costs: the rounds' own table
         if (o.lookup_max_t > 0)
             std::fprintf(stderr, "strata serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
                          o.lookup_max_t, S_mtp, size_list(policy.sizes(), S, policy.sizes_hi()).c_str());

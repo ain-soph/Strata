@@ -14,17 +14,22 @@
 public:
     // the request's bound (serve_stop_bound / serve_hold_remaining) in the host's 64-bit terms
     struct GrLimits { bool bound = false; int64_t produced = 0, max_new = 0, hold_n = -1, hold_id = -1; };
-    struct GrAcc { int a = 0, T = 0; int64_t p = 0; int32_t W[3] = {}, out[3] = {}; uint32_t nf = 0; };
-    struct GrNext { int T = 1; int32_t d[2] = {}; float pr[2] = {}; bool have1 = false; };
+    // a round's window: T rows; bit t of mask = row t is W[t] (the host's), else row 0 is the round before's out[a] and row t its draft
+    // t - 1 (the GPU's).  k4: the round's draft steps stop at the first draft below k4_min_p (the next window's rule is min-p alone)
+    struct GrWin { int T = 1; int32_t W[MAXT] = {}; uint32_t mask = 0; bool k4 = false; float k4_min_p = 0.0f; };
+    struct GrAcc { int64_t round = 0, p = 0; int a = 0, T = 0; int32_t W[MAXT] = {}, out[MAXT] = {}; uint32_t nf = 0; };
     bool gr_able(std::string& why);
-    bool gr_begin(const int32_t* W, int Tn, int64_t p, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err);
+    bool gr_begin(const GrWin& w, int64_t p, int ns, const GrLimits& lim, const int64_t* eos, int n_eos, std::string& err);
     bool gr_accept(GrAcc& acc, std::string& err);
-    bool gr_next(float min_p, int cap, GrNext& nx, std::string& err);
-    bool gr_submit(int Tn, const GrLimits& lim, std::string& err);
-    bool gr_end(int32_t* drafts, float* probs, float min_p, std::string& err);
+    bool gr_go(bool drop, bool* dropped, std::string& err);
+    bool gr_draft(int j, int32_t* tok, float* prob, std::string& err);
+    bool gr_submit(const GrWin& w, const GrLimits& lim, std::string& err);
+    bool gr_precode_t(int Tn);
+    bool gr_end(std::string& err);
+    int gr_times(std::vector<std::pair<int64_t, double>>& out);
     bool gr_active() const { return gr_live_; }
     void gr_report(FILE* f);
-    void gr_prewarm();
+    void gr_prewarm(int ns);
 private:
     void gr_init();
     int lgr_ = -1;
@@ -32,16 +37,27 @@ private:
     std::string gr_err_;
     int gr_neos_ = 0;               // the end tokens in geos_
     mtl::Buffer gctl_, gring_, gchR_, glim_, geos_, gnf_, glp_;
-    struct GrVar { std::vector<mtl::Dispatch> ds; std::vector<size_t> waits; std::vector<std::pair<size_t, int>> sigs; };
-    // three publish events a round (after chain_accept, draft 0, draft 1): the outputs come ~1 ms before the drafts, so the next
-    // window's first PLE rows are read meanwhile, and a STOP that answers the round's tokens still lands before the next round is
-    // committed (the host path's reaction time between windows).  (One event a round, after draft 1, was measured 2-4% slower on
-    // qwen4-fused and is not kept.)
-    std::map<int, GrVar> gvar_;
+    // gdg_: indirect grids the round's own kernels set (chain_gate: the fold's, zero when the host drops the round; chain_dgate, K4: each
+    // later draft step's dispatches', zero when an earlier draft is below the round's min-p); gdgt_: the grids as encoded (templates).
+    // Slot 0 is the fold's (every gdn_step of the fold has the same grid); draft step j's dispatches have a range of gr_dg_[j] (chain_dg.h:
+    // written once, shared by every round list that encodes the same grids - all of them: the draft steps do not depend on the window)
+    mtl::Buffer gdg_, gdgt_;
+    static constexpr int GR_DG_SLOTS = 512;
+    int gr_dg_n_ = 1;               // slots handed out
+    std::vector<strata_metal::DgRange> gr_dg_[MAXT];
+    struct GrVar { std::vector<mtl::Dispatch> ds; std::vector<size_t> waits; std::vector<std::pair<size_t, int>> sigs; size_t gate = 0; };
+    // a publish event after chain_accept and after each draft step: the outputs come ~1 ms before the drafts, so the next window's first
+    // PLE rows are read meanwhile, the host takes its go / drop decision before the GPU reaches the round's commit, and the window rule
+    // asks for the drafts one by one
+    std::map<uint64_t, GrVar> gvar_;
     int gr_mq_qa_ = -1, gr_mq_am_ = -1;   // mtp_encode inside a round: its QsaArgs from gctl_ at these offsets
+    int gr_ns_ = 2;                 // the draft steps a round runs (S_mtp - 1)
+    bool gr_k4_ = true;             // the round lists hold the K4 draft gates (STRATA_METAL_CHAIN_K4=0: not)
+    bool gr_ahead_ = true;          // gr_precode_t encodes the lookup windows the host expects (STRATA_METAL_CHAIN_AHEAD=0: not; bench / rollback)
+    bool gr_nogate_ = false;        // STRATA_METAL_CHAIN_NOGATE=1 (measurement only): no go wait before the commit, no round can be dropped
     GrVar& gr_var(int Tn, int hp, bool sel, bool split);
     void gr_fold(std::vector<mtl::Dispatch>& ds, int Tn, int hp);
-    void* gr_encode(int Tn, int hp, bool sel, bool split, int64_t round, uint64_t ev, int pre_fold, int pre_fold_hp, bool iota);
+    void* gr_encode(int Tn, int hp, bool sel, bool split, int64_t round, int pre_fold, int pre_fold_hp, bool iota);
     bool gr_sel(int64_t p, int Tn) const { return !(fuse_ && p + Tn <= G_BUD); }
     void gr_precode();
     void gr_ple_rows(const int32_t* tok, int n, uint32_t* rows) const;
@@ -51,23 +67,28 @@ private:
     void gr_drop_pre();
     void gr_shutdown();
     bool gr_publish(int64_t round, int k, std::string& err);
-    void gr_set_lim(int64_t round, int Tn, int64_t p, const GrLimits& lim);
+    void gr_set_lim(int64_t round, const GrWin& w, int64_t p, const GrLimits& lim);
     uint32_t* gr_st() const;
     // the host's view of the chain
-    int64_t gr_round_ = 0;          // rounds ever run (the ring's tags and the publish values; never reset)
+    int64_t gr_round_ = 0;          // rounds ever run (the ring's tags, the publish and chain event values; never reset)
     uint32_t gr_gen_ = 0;           // the chain's generation (ring tags, GrLim): +1 at every chain start and every slot change
-    uint64_t gr_ev_ = 0;            // the chain event's last value the host signalled
-    uint64_t gr_ev_hi_ = 0;         // the highest value a committed buffer waits for (signalled before any blocking wait)
+    uint64_t gr_ev_hi_ = 0;         // the highest chain event value a committed buffer waits for (signalled before any blocking wait)
     int64_t gr_p_ = 0;              // the current round's first cell
     int gr_T_ = 0, gr_a_ = 0, gr_hp_ = 0;
-    int32_t gr_W_[3] = {}, gr_out_[3] = {}, gr_nd_[2] = {};
+    int32_t gr_W_[MAXT] = {}, gr_out_[MAXT] = {};
+    int32_t gr_dt_[MAXT] = {};      // the current round's drafts as the host read them (clamped, as chain_next leaves them)
+    float gr_dp_[MAXT] = {};        // ... their probabilities
+    uint32_t gr_dread_ = 0;         // ... which of them (bit j)
+    bool gr_went_ = false, gr_dropped_ = false;   // the current round's go / drop is given; it was a drop
+    int64_t gr_acc_round_ = -1;     // the round whose outputs the host has read (gr_accept)
     int64_t gr_mrope_hi_ = 0;
-    void* gr_pre_[4][2] = {};       // the next round's encoded buffers by (T, sel)
-    bool gr_pre_split_[4][2] = {};  // ... and whether each takes the split selection (tk_split_at at the round's lowest start)
+    void* gr_pre_[MAXT + 1][2] = {};       // the next round's encoded buffers by (T, sel)
+    bool gr_pre_split_[MAXT + 1][2] = {};  // ... and whether each takes the split selection (tk_split_at at the round's lowest start)
     int64_t gr_pre_round_ = -1;
     bool gr_pre_iota_ = false;      // they restore the identity cell lists first (the round before them selected)
-    struct GrCb { void* cb; int T; int64_t round, p; int32_t W[3]; double t_commit; };
+    struct GrCb { void* cb; int T; int64_t round, p; int32_t W[MAXT]; double t_commit; };
     std::deque<GrCb> gr_fly_;
+    std::vector<std::pair<int64_t, double>> gr_done_;   // reaped rounds' GPU time (ms), for the cost table (gr_times)
     // test hooks: STRATA_METAL_NAN_AT=<pos>[:all] (a NaN in the logits row of that position, once a process, host path and
     // rounds alike); STRATA_METAL_CHAIN_FAULT=gather:<n>|fold:<n> (the n-th PLE read of a round fails / the n-th round's buffer
     // reports a failure)
@@ -83,8 +104,10 @@ private:
     void nan_arm(int64_t pos0, int Tn);
     void nan_rows_push(std::vector<mtl::Dispatch>& ds);
     int64_t fault_gather_ = -1, fault_fold_ = -1, n_gather_ = 0, n_reaped_ = 0;
-    // STRATA_METAL_CHAIN_FAULT=hang:<n>: the n-th round of the process waits for an event value nobody signals (a stuck buffer)
-    int64_t fault_hang_ = -1, gr_first_round_ = -1;
+    // STRATA_METAL_CHAIN_FAULT=hang:<n>[:<ms>]: the n-th round of the process waits for an event value nobody signals (a stuck
+    // buffer), or that a thread signals <ms> after the round's commit (the drain deadline's test: a buffer that is still running, not
+    // hung, so Metal's own GPU timeout does not end it first)
+    int64_t fault_hang_ = -1, gr_first_round_ = -1, fault_hang_ms_ = -1;
     // the two deadlines (separate): a publish event (a round's results) and the drain (a buffer in flight completing, when the chain
     // ends or fails).  Past the publish deadline the chain fails (ERR, the request ends); past the drain deadline the engine ends
     // (ERR, exit: an unfinished buffer may still read the buffers it was encoded with), and the server starts it again.
@@ -96,7 +119,8 @@ private:
     // statistics (STRATA_METAL_CHAIN_PROF=1 prints them at every chain's end; always kept)
     struct GrStat {
         int64_t rounds = 0, chains = 0, slow_enc = 0, gaps_n = 0, gap_big = 0;
-        int64_t nT[4] = {};
-        double gpuT[4] = {}, gap_ms = 0, enc_ms = 0, wait_acc_ms = 0, wait_next_ms = 0, gather_ms = 0, sig_after_commit_ms = 0;
+        int64_t ahead = 0, ahead_used = 0;   // lookup windows encoded ahead (gr_precode_t), and of them the ones a round ran
+        int64_t nT[MAXT + 1] = {}, drops = 0;
+        double gpuT[MAXT + 1] = {}, gap_ms = 0, enc_ms = 0, wait_acc_ms = 0, wait_next_ms = 0, gather_ms = 0, sig_after_commit_ms = 0;
         double last_end = 0, wall_ms = 0;
     } gstat_;

@@ -3,7 +3,7 @@
 One branch for both models served on an Apple M5 Ultra (96 GB): **Qwen4-35B-A3B** (unsloth UD-Q6_K_XL,
 `STRATA_GEOMETRY=q4_lite`, `build-metal-q4lite`; also the AtomicChat Qwen4 entry) and **Qwen3.8-Flash-Next** (AtomicChat
 AD-4.27, `STRATA_GEOMETRY=flash_next`, `build-metal-serving`, on demand). It is upstream `main` plus the short stack below.
-Base: upstream `main` @ `68d642db5` (v0.2.30), built on 2026-12-13.
+Base: upstream `main` @ `a88dd1868`, rebased on 2026-12-14.
 
 Rule for this stack: every patch is either the content of an upstream PR branch (`upr/*`, one commit on `main`) or a patch
 with an upstream issue / PR plan. A patch is deleted from this stack as soon as upstream has it; the `upr/*` patches are
@@ -52,6 +52,10 @@ The Metal engine is compiled for one geometry (`STRATA_GEOMETRY`), so the two mo
 | 14 | ... P1: windows of 1..8 rows from the host's rule, the STOP gate, K4 draft gates, lookup windows encoded ahead, the rounds' own draft-costs table | Qwen4 release bar about +10%, Flash-Next about +8% (R1) | with #13; `CHAIN_K4`, `CHAIN_AHEAD` on (`=0` off); bench hooks `CHAIN_NOGATE`, `CHAIN_ALT` | Chain PR 3. Drop when merged |
 | 15 | ... P2: sampled, penalised and biased heads in the chain | the rounds sample as `Verifier::run` (shared `encode_sampler`, Philox per position, penalty rows / count table) | with #13; `CHAIN_PENCNT` (64) | Chain PR 4. Drop when merged |
 | 16 | settings register: the chain's `STRATA_*` names | 14 names; `--check` passes | - | Goes with #12-#15 |
+| 17 | Metal dense QSA indexer-Q skip (`QSA_NO_IQ`), coherent `router_route`, and MoE shared/routed concurrency overlap | skips dead `indexer.q_proj` GEMV + `qsa_prep` branch when `pos <= G_BUD`, fixes `router.metal` M5 Ultra cross-TG atomic coherence (`device atomic_uint*`), overlaps `swiglu_prep`↔`moe_gu` and `ffn_down_shexp`↔`moe_down` (all bitwise identical) | on; `STRATA_METAL_QSA_IQ_SKIP=0`, `STRATA_METAL_ROUTER_FUSE=0` off | Unsloth-inspired (`#3505`) + local Metal kernel PRs |
+| 18 | Metal pure-SIMD Q8_0 HC kernels for decode windows (`T >= 3`) | `gr_simd.metal` (`gr_down_q8_nr_8_8_2` with `NR=2` + `packed_ushort4` `char4` dot, `gr_up_q8_fast_1` with `lo_tg` staging), `tests/hc_simd_parity.cpp`; `T3` HC `-8.3%`, KL unchanged (`0.04596`, top-1 `93.49%`), `+0 MiB` VRAM | on (`ntok >= 3`); `STRATA_METAL_HC_FAST=0` off, `STRATA_METAL_HC_FAST_MIN_T` (3) | New PR |
+| 19 | Metal `Dflash2Drafter::load` DF2P metadata propagation | populates `N_`, `L_`, `NH_`, `NKV_`, `HD_`, `I_`, `window_`, `group_`, `rank_`, `theta_`, `eps_`, `vocab_` from pack `cfg` (unblocks Qwen4 `n_embd=2048` DFlash2) | always | Bugfix on #58e819823, PR |
+| 20 | settings register: `hc-opt` `STRATA_METAL_*` names | 4 names (`QSA_IQ_SKIP`, `ROUTER_FUSE`, `HC_FAST`, `HC_FAST_MIN_T`); `--check` passes | - | Goes with #17-#18 |
 
 Size without the chain: 11 commits (the chain: 5 more, +4132 / -179 lines in `engine`, of them generate.cpp +23 / -1,
 window.cpp +328 / -154, verify.cpp 0; see `runs/chain-ext-20261205/SLIM-CHAIN-20261213.md`); see `runs/slim-20261213/CHECKPOINT.md` in the serving repo for lines per file and the range-diff
@@ -60,7 +64,7 @@ against the full stack and the `upr/*` branches.
 ## Serving settings
 
 - Qwen4 (both entries, one slot): `STRATA_METAL_STREAM=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0
-  STRATA_METAL_MTP_GGUF=<mtp-q8_0.gguf>`, `--spec 3`.
+  STRATA_METAL_MOE_DN=4,1,4 STRATA_METAL_MTP_GGUF=<mtp-q8_0.gguf>`, `--spec 3 --spec-min-p 0.5 --lookup-max-t 8`.
 - Flash-Next (`--batch 2`, `parallel: 2`, entry off by default): `STRATA_METAL_STREAM=0 STRATA_METAL_COMPACT_BATCH=1
   STRATA_METAL_BATCH_MTP=1 STRATA_METAL_PROMPT_CHUNK=2048`. Prompt reading: the Flash-Next serve templates pass
   `--prefill auto`, which upstream makes 1024-token calls on Metal (slower than the live release's 2048-row calls). Not

@@ -6,6 +6,7 @@
 //   gr_norm_comb (gr2.metal) the MoE combine folded into the next gr_norm  ==  moe_combine_sh + gr_norm (R', xn)
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "engine/geo.h"
 
 #include <cstdio>
 #include <cstring>
@@ -26,7 +27,7 @@ struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 int main() {
     mtl::Context cx;
     const int lib = cx.compile({"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal",
-                                "gr2.metal", "glue.metal"});
+                                "gr2.metal", "glue.metal"}, strata_metal::geo::prelude());
     std::printf("device %s\n", cx.device_name().c_str());
     int fails = 0;
     const int N = 2560, NO = 48, MAXT = 8;
@@ -67,28 +68,31 @@ int main() {
     }
     // ---- router_route
     {
+        const int QN = strata_metal::geo::N, QTOPK = strata_metal::geo::TOPK;
         for (int rty : {ref::BF16, ref::F32})
         for (const int NE : {512, 256}) {   // (256: the expert-pruned Coder; the logits rows keep their 512-float stride)
-        const size_t rbr = ref::row_bytes(rty, N);
+        const size_t rbr = ref::row_bytes(rty, QN);
         mtl::Buffer Wr = cx.alloc(rbr * NE), lg1 = cx.alloc(4 * MAXT * 512), lg2 = cx.alloc(4 * MAXT * 512),
-                    id1 = cx.alloc(4 * MAXT * 10), id2 = cx.alloc(4 * MAXT * 10), w1 = cx.alloc(4 * MAXT * 10),
-                    w2 = cx.alloc(4 * MAXT * 10), pl1 = cx.alloc(4 * P_INTS), pl2 = cx.alloc(4 * P_INTS), cnt = cx.alloc(16);
-        ref::random_blocks(rty, Wr.as<uint8_t>(), NE, N, 9, 0.05f);
+                    id1 = cx.alloc(4 * MAXT * QTOPK), id2 = cx.alloc(4 * MAXT * QTOPK), w1 = cx.alloc(4 * MAXT * QTOPK),
+                    w2 = cx.alloc(4 * MAXT * QTOPK), pl1 = cx.alloc(4 * P_INTS), pl2 = cx.alloc(4 * P_INTS), cnt = cx.alloc(16);
+        mtl::Buffer xpq = cx.alloc(4 * ((size_t)4 * MAXT * QN + MAXT * QN / 16));
+        for (size_t i = 0; i < xpq.bytes / 4; ++i) xpq.as<float>()[i] = r.sym();
+        ref::random_blocks(rty, Wr.as<uint8_t>(), NE, QN, 9, 0.05f);
         mtl::Pipeline pr = cx.pipeline(lib, "moe_route");
-        for (int nt = 1; nt <= 4; ++nt) {
+        for (int nt = 1; nt <= MAXT; ++nt) {
             mtl::Pipeline pg = cx.pipeline(lib, "gemv_" + std::to_string(rty) + "_32_1_4_1", mtl::Constants().i(0, nt)),
                           pf = cx.pipeline(lib, "router_route_" + std::to_string(rty), mtl::Constants().i(0, nt));
-            const size_t s16 = (size_t)4 * 4 * MAXT * N;
-            GemvArgs ga{(uint32_t)N, (uint32_t)NE, (uint32_t)nt, (uint32_t)rbr, (uint32_t)N, 512u};
+            const size_t s16 = (size_t)4 * 4 * MAXT * QN;
+            GemvArgs ga{(uint32_t)QN, (uint32_t)NE, (uint32_t)nt, (uint32_t)rbr, (uint32_t)QN, 512u};
             MoeArgs ma{};
             ma.n_tok = nt;
-            ma.topk = 10;
+            ma.topk = QTOPK;
             ma.n_expert = NE;
             ma.gx_gu = 5;
             ma.gx_dn = 20;
             mtl::Dispatch g;
             g.p = &pg;
-            g.args = {mtl::Arg::B(Wr), mtl::Arg::B(xp), mtl::Arg::B(xp, s16), mtl::Arg::B(lg1), mtl::Arg::V(ga)};
+            g.args = {mtl::Arg::B(Wr), mtl::Arg::B(xpq), mtl::Arg::B(xpq, s16), mtl::Arg::B(lg1), mtl::Arg::V(ga)};
             g.grid[0] = NE / 4;
             g.tg[0] = 128;
             mtl::Dispatch rt;
@@ -102,24 +106,32 @@ int main() {
                 std::memset(pl2.ptr, 0, pl2.bytes);
                 mtl::Dispatch f;
                 f.p = &pf;
-                f.args = {mtl::Arg::B(Wr), mtl::Arg::B(xp), mtl::Arg::B(xp, s16), mtl::Arg::B(lg2), mtl::Arg::V(ga), mtl::Arg::B(id2),
+                f.args = {mtl::Arg::B(Wr), mtl::Arg::B(xpq), mtl::Arg::B(xpq, s16), mtl::Arg::B(lg2), mtl::Arg::V(ga), mtl::Arg::B(id2),
                           mtl::Arg::B(w2), mtl::Arg::B(pl2), mtl::Arg::V(ma), mtl::Arg::B(cnt)};
                 f.grid[0] = NE / 16;
                 f.tg[0] = 512;
                 cx.run({f});
-                ok = ok && std::memcmp(lg1.ptr, lg2.ptr, 4 * nt * 512) == 0 && std::memcmp(id1.ptr, id2.ptr, 4 * nt * 10) == 0 &&
-                     std::memcmp(w1.ptr, w2.ptr, 4 * nt * 10) == 0 && std::memcmp(pl1.ptr, pl2.ptr, 4 * P_INTS) == 0 &&
-                     cnt.as<uint32_t>()[0] == 0;
+                const bool ok_lg = std::memcmp(lg1.ptr, lg2.ptr, 4 * nt * 512) == 0;
+                const bool ok_id = std::memcmp(id1.ptr, id2.ptr, 4 * nt * QTOPK) == 0;
+                const bool ok_w  = std::memcmp(w1.ptr, w2.ptr, 4 * nt * QTOPK) == 0;
+                const bool ok_pl = std::memcmp(pl1.ptr, pl2.ptr, 4 * P_INTS) == 0;
+                const bool ok_cn = cnt.as<uint32_t>()[0] == 0;
+                if (!(ok_lg && ok_id && ok_w && ok_pl && ok_cn)) {
+                    std::printf("  rep %d diff: lg=%d id=%d w=%d pl=%d cnt=%u (id1[0]=%d id2[0]=%d lg[0]=%g/%g)\n",
+                                rep_, ok_lg, ok_id, ok_w, ok_pl, cnt.as<uint32_t>()[0],
+                                id1.as<int>()[0], id2.as<int>()[0], lg1.as<float>()[0], lg2.as<float>()[0]);
+                }
+                ok = ok && ok_lg && ok_id && ok_w && ok_pl && ok_cn;
             }
             fails += !ok;
-            std::printf("router_route %s ntok %d: logits, ids, w, plan bitwise (2 runs) %s\n", ref::type_name(rty), nt,
-                        ok ? "PASS" : "FAIL");
+            std::printf("router_route %s N=%d NE=%d topk=%d ntok %d: logits, ids, w, plan bitwise (2 runs) %s\n",
+                        ref::type_name(rty), QN, NE, QTOPK, nt, ok ? "PASS" : "FAIL");
         }
         }
     }
     // ---- gr_norm_comb
     {
-        const int HC = 4, TOPK = 10;
+        const int HC = 4, TOPK = strata_metal::geo::TOPK;
         mtl::Buffer R0 = cx.alloc(4 * MAXT * HC * N), R1 = cx.alloc(4 * MAXT * HC * N), R2 = cx.alloc(4 * MAXT * HC * N),
                     ye = cx.alloc(4 * (size_t)MAXT * TOPK * N), ysh = cx.alloc(4 * MAXT * N), sgv = cx.alloc(4 * MAXT),
                     plan = cx.alloc(4 * P_INTS), inj = cx.alloc(4 * MAXT * HC), wn = cx.alloc(4 * HC * N), bo = cx.alloc(4 * MAXT * N),

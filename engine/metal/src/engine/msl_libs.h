@@ -31,6 +31,7 @@ inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
 inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader}; }
 inline MslLib lib_sample() { return {{"sample.metal"}, kNoQuantHeader}; }
 inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoQuantHeader}; }
+inline MslLib lib_hc_simd() { return {{"gr_simd.metal"}, geo::prelude() + kNoQuantHeader}; }
 // the looped recurrent core (--loop-adapter, loop.inc)
 inline MslLib lib_loop(const std::string& engine_dir) { return {{engine_dir + "/loop.metal"}, kNoQuantHeader}; }
 // the MTP draft layer

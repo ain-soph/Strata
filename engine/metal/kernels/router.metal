@@ -5,12 +5,54 @@
 // the counter.  No threadgroup waits for another.  ids / w / plan are bitwise moe_route's.
 // Buffers: W, xp, s16, logits, args (GemvArgs: n_out = n_expert), ids, w, plan, MoeArgs, counter (one uint, zero).
 
-static inline void route_body(device const float* logits, device int* ids, device float* w, device int* plan,
+template <int NL>
+static inline void route_tok_atomic(device atomic_uint* l, device int* ids, device float* w, ushort lane) {
+    float v[NL];
+    for (int i = 0; i < NL; ++i) v[i] = as_type<float>(atomic_load_explicit(l + lane + 32 * i, memory_order_relaxed));
+    float mx = -INFINITY;
+    for (int i = 0; i < NL; ++i) mx = max(mx, v[i]);
+    for (ushort m = 16; m > 0; m >>= 1) mx = max(mx, simd_shuffle_xor(mx, m));
+    float sum = 0.0f;
+    for (int i = 0; i < NL; ++i) {
+        v[i] = exp(v[i] - mx);
+        sum += v[i];
+    }
+    for (ushort m = 16; m > 0; m >>= 1) sum += simd_shuffle_xor(sum, m);
+    const float rcp = 1.0f / sum;
+    for (int i = 0; i < NL; ++i) {
+        v[i] *= rcp;
+        if (isnan(v[i])) v[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, ssum = 0.0f;
+    for (int rank = 0; rank < ROUTE_K; ++rank) {
+        float best = v[0];
+        int ex = lane;
+        for (int i = 1; i < NL; ++i)
+            if (v[i] > best) { best = v[i]; ex = lane + 32 * i; }
+        for (ushort m = 16; m > 0; m >>= 1) {
+            const float ob = simd_shuffle_xor(best, m);
+            const int oe = simd_shuffle_xor(ex, m);
+            if (ob > best || (ob == best && oe < ex)) { best = ob; ex = oe; }
+        }
+        if ((ex & 31) == lane) {
+            v[ex / 32] = -INFINITY;
+            ids[rank] = ex;
+            ssum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    for (ushort m = 16; m > 0; m >>= 1) ssum += simd_shuffle_xor(ssum, m);
+    ssum = max(ssum, 6.103515625e-5f);
+    const float inv = 1.0f / ssum;
+    if (lane < ROUTE_K) w[lane] = selected * inv;
+}
+
+static inline void route_body(device atomic_uint* logits, device int* ids, device float* w, device int* plan,
                               constant MoeArgs& a, ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
                               threadgroup int* s_ent) {
     if (sg < a.n_tok) {   // (route_tok: moe.metal; 512 experts: NL 16, the 256-expert Coder: NL 8)
-        if (a.n_expert == 256) route_tok<8>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
-        else route_tok<16>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
+        if (a.n_expert == 256) route_tok_atomic<8>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
+        else route_tok_atomic<16>(logits + sg * 512, ids + sg * ROUTE_K, w + sg * ROUTE_K, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
@@ -18,7 +60,7 @@ static inline void route_body(device const float* logits, device int* ids, devic
 
 template <int F>
 kernel void router_route(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
-                         device const float* s16 [[buffer(2)]], device float* logits [[buffer(3)]],
+                         device const float* s16 [[buffer(2)]], device atomic_uint* logits [[buffer(3)]],
                          constant GemvArgs& ga [[buffer(4)]], device int* ids [[buffer(5)]], device float* w [[buffer(6)]],
                          device int* plan [[buffer(7)]], constant MoeArgs& a [[buffer(8)]],
                          device atomic_uint* counter [[buffer(9)]],
@@ -50,11 +92,12 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
     }
     for (int t = 0; t < NTOK; ++t) {
         const float v = lane_sum<32>(acc[t]);
-        if (lane == 0 && row < int(ga.n_out)) logits[t * int(ga.y_stride) + row] = v;
+        if (lane == 0 && row < int(ga.n_out))
+            atomic_store_explicit(logits + t * int(ga.y_stride) + row, as_type<uint>(v), memory_order_relaxed);
     }
-    // the last threadgroup to finish routes
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    // the last threadgroup to finish routes (device-coherent atomics + release/acquire fence via seq_cst device fence)
     threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     if (tid == 0) last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!last) return;

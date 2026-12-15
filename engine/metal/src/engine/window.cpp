@@ -464,7 +464,7 @@ private:
         g -= b; u -= b; d -= b;
         return (size_t) b;
     }
-    int lib_ = -1, lgdn_ = -1, lqsa_ = -1, lsmp_ = -1, lple_ = -1;
+    int lib_ = -1, lgdn_ = -1, lqsa_ = -1, lsmp_ = -1, lple_ = -1, lhc_simd_ = -1;
     bool samp_on_ = false;
     strata::kernels::SamplerParams samp_;
     const int32_t* samp_hist_ = nullptr;
@@ -550,7 +550,7 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
-    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
+    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, rcnt_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
@@ -1053,6 +1053,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
         lple_ = cc(lib_ple(engine_msl_dir()));
+        lhc_simd_ = cc(lib_hc_simd());
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
     if (loop_adapter_wanted() && !loop_open(err)) return false;
@@ -1063,7 +1064,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
-    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); h_ = A(4 * MAXT * TOPK * NFF);
+    ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); rcnt_ = A(64); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
@@ -1400,6 +1401,33 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
+    static const bool hc_fast = !(std::getenv("STRATA_METAL_HC_FAST") && std::string(std::getenv("STRATA_METAL_HC_FAST")) == "0");
+    static const int hc_fast_min_t = [] {
+        const char* e = std::getenv("STRATA_METAL_HC_FAST_MIN_T");
+        return e ? std::max(1, std::atoi(e)) : 3;
+    }();
+    const bool use_hc_fast = hc_fast && lhc_simd_ >= 0 && ntok >= hc_fast_min_t && q8 && q8u && !hcld && (LR <= 256) &&
+                             (LR % 2 == 0) && (HC % 2 == 0) && (N % 16 == 0);
+    if (use_hc_fast) {
+        d2.p = P(lhc_simd_, "gr_down_q8_nr_8_8_2", mtl::Constants().i(1, ntok).b(38, injf).b(39, final_),
+                 std::string("gr_down_q8_nr_8_8_2#") + std::to_string(ntok) + (injf ? "f" : "") + (final_ ? "z" : ""));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
+                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+        d2.grid[0] = final_ ? (LR / 2) : ((LR + HC) / 2);
+        d2.tg[0] = 256;
+        push(ds, d2);
+        mtl::Dispatch d3;
+        d3.p = P(lhc_simd_, "gr_up_q8_fast_1", x16c(mtl::Constants().i(1, ntok)),
+                 x16k(std::string("gr_up_q8_fast_1#") + std::to_string(ntok)));
+        GrArgs au = a;
+        au.n_tok = MAXT;   // the plane stride of the prepared activation
+        d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
+        d3.grid[0] = N / 16;
+        d3.tg[0] = 256;
+        push(ds, d3);
+        cur_inj_ = 1 - cur_inj_;
+        return;
+    }
     const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
                         : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
@@ -1515,14 +1543,19 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         }
     } else {
         const int qi = loop_qi(l);
+        const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
+        static const bool skip_iq = !(std::getenv("STRATA_METAL_QSA_IQ_SKIP") && std::string(std::getenv("STRATA_METAL_QSA_IQ_SKIP")) == "0");
+        const bool need_iq = sel || !skip_iq;
         gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, G_QFULL, ntok);
         nb_ = true;
         gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
         nb_ = true;
         gemv(ds, T(b + "attn_v.weight"), XA_, vcur_, G_KV, ntok);
         nb_ = true;
-        gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
-        nb_ = true;
+        if (need_iq) {
+            gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
+            nb_ = true;
+        }
         gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
         loop_lora(ds, l, kQsaQ, XA_.b, N, qfull_, 0, G_QFULL, ntok);
         loop_lora(ds, l, kQsaK, XA_.b, N, kcur_, 0, G_KV, ntok);
@@ -1543,7 +1576,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // (QSA_UNDO, fc 35: the replaced tail values of each row go to undo_, for the commit of a window with rejected rows)
         mtl::Constants uc = rw ? rcm : qsa_c();
         if (qsa_undo_) uc = uc.b(35, true);
-        const std::string uk = (rw ? std::string(mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows") : qsa_k()) + (qsa_undo_ ? "#u" : "");
+        if (!need_iq) uc = uc.b(36, true);
+        const std::string uk = (rw ? std::string(mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows") : qsa_k()) +
+                               (qsa_undo_ ? "#u" : "") + (!need_iq ? "#noiq" : "");
         d.p = P(lqsa_, "qsa_prep", uc, uk);
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_), mtl::Arg::B(ikr_),
                   mtl::Arg::B(W_, T(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(b + "attn_k_norm.weight").offset),
@@ -1571,7 +1606,6 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
         s.grid[1] = st1 ? 1 : ntok;
         s.tg[0] = 256;
-        const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
         if (sel) {
             push(ds, s);
             if (rec_) rec_->push_back({(int) ds.size() - 1, strata_metal::POS_SCORE});
@@ -1634,9 +1668,82 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
     act_rot(ds, XF_, N, ntok);
     const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
-    gemv(ds, trt, XF_, logits_, 512, ntok);
+    const int n_rout = trt.shape.size() > 1 ? (int) trt.shape[1] : 1;
+    // Fused router GEMV + moe_route (router.metal): bitwise identical to gemv_{0,30}_32_1_4_1 + moe_route, saving 1 barrier/layer.
+    static const bool rfuse_env = !(std::getenv("STRATA_METAL_ROUTER_FUSE") && std::string(std::getenv("STRATA_METAL_ROUTER_FUSE")) == "0");
+    const bool rfuse = rfuse_env && !sx_on_ && !stream_ && !loop_has(l, kMoeGate) && (trt.type == ref::F32 || trt.type == ref::BF16) &&
+                       (nexp_ == 256 || nexp_ == 512) && n_rout == nexp_;
+    MoeArgs ma{};
+    size_t ebase = 0;
+    int gs = 4, ds_ = 4;
+    bool m16 = false;
+    std::string gun, dnn;
+    int tg_type = 0, td_type = 0;
+    if (!sx_on_) {
+        const gguf::Tensor &tg_ = T(b + "ffn_gate_exps.weight"), &tu = T(b + "ffn_up_exps.weight"),
+                           &td = T(b + "ffn_down_exps.weight");
+        tg_type = tg_.type;
+        td_type = td.type;
+        ma.gate_off = tg_.offset;
+        ma.up_off = tu.offset;
+        ma.down_off = td.offset;
+        if (stream_) {   // offsets inside the expert's arena slot
+            ma.gate_off = 0;
+            ma.up_off = st_->up_in_slot(l);
+            ma.down_off = st_->down_in_slot(l);
+        }
+        ebase = moe_rebase(ma.gate_off, ma.up_off, ma.down_off);
+        ma.gu_row = (uint32_t) ref::row_bytes(tg_.type, N);
+        ma.d_row = (uint32_t) ref::row_bytes(td.type, NFF);
+        ma.gu_stride = (uint64_t) ma.gu_row * NFF;
+        ma.d_stride = (uint64_t) ma.d_row * N;
+        ma.n_embd = N;
+        ma.n_ff = NFF;
+        ma.n_tok = ntok;
+        ma.topk = TOPK;
+        ma.n_expert = nexp_;
+        const bool dq2 = td.type == ref::Q2_0;
+        const bool tq_ = tg_.type >= 144;
+        int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1;
+        const bool m4 = !m5_layout();
+        int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
+            dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
+        {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S
+            static const auto parse = [](const char* name, int* o) {
+                const char* e = std::getenv(name);
+                return e && std::sscanf(e, "%d,%d,%d", &o[0], &o[1], &o[2]) == 3;
+            };
+            static int gu_o[3], dn_o[3];
+            static const bool gu_e = parse("STRATA_METAL_MOE_GU", gu_o), dn_e = parse("STRATA_METAL_MOE_DN", dn_o);
+            if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
+            if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
+        }
+        m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        ma.gx_gu = NFF / (gs * (32 / gl) * gr);
+        ma.gx_dn = N / (ds_ * (32 / dl) * dr);
+        gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
+              "_" + std::to_string(gr) + "_" + std::to_string(gs);
+        dnn = std::string(m16 ? "moe_down16_" : "moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
+              std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
+    }
+    if (rfuse) {
+        const std::string rfn = "router_route_" + std::to_string(trt.type);
+        GemvArgs ga{(uint32_t) N, (uint32_t) n_rout, (uint32_t) ntok, (uint32_t) ref::row_bytes(trt.type, N), (uint32_t) N, 512u};
+        mtl::Dispatch rf;
+        rf.p = P(lib_, rfn, mtl::Constants().i(0, ntok), rfn + "#" + std::to_string(ntok));
+        rf.args = {mtl::Arg::B(W_, trt.offset),
+                   mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(trt.type)),
+                   mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4),
+                   mtl::Arg::B(logits_), mtl::Arg::V(ga), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_),
+                   mtl::Arg::V(ma), mtl::Arg::B(rcnt_)};
+        rf.grid[0] = (uint32_t) (nexp_ / 16);
+        rf.tg[0] = 512;
+        push(ds, rf);
+    } else {
+        gemv(ds, trt, XF_, logits_, 512, ntok);
+    }
     nb_ = true;
-    if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
+    if (!rfuse && loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
     if (stream_ && st_pred_ && l + 1 < G_NL) {   // the next layer's routing guessed from this layer's FFN input
         nb_ = true;   // beside the router GEMV
         gemv(ds, T("blk." + std::to_string(l + 1) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
@@ -1760,55 +1867,14 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, cb);
     }
     if (!sx_on_) {
-        MoeArgs a{};
-        const gguf::Tensor &tg_ = T(b + "ffn_gate_exps.weight"), &tu = T(b + "ffn_up_exps.weight"),
-                           &td = T(b + "ffn_down_exps.weight");
-        a.gate_off = tg_.offset;
-        a.up_off = tu.offset;
-        a.down_off = td.offset;
-        if (stream_) {   // offsets inside the expert's arena slot
-            a.gate_off = 0;
-            a.up_off = st_->up_in_slot(l);
-            a.down_off = st_->down_in_slot(l);
+        const MoeArgs a = ma;
+        if (!rfuse) {
+            mtl::Dispatch r;
+            r.p = P(lib_, "moe_route", {}, "moe_route");
+            r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+            r.tg[0] = 512;
+            push(ds, r);
         }
-        const size_t ebase = moe_rebase(a.gate_off, a.up_off, a.down_off);
-        a.gu_row = (uint32_t) ref::row_bytes(tg_.type, N);
-        a.d_row = (uint32_t) ref::row_bytes(td.type, NFF);
-        a.gu_stride = (uint64_t) a.gu_row * NFF;
-        a.d_stride = (uint64_t) a.d_row * N;
-        a.n_embd = N;
-        a.n_ff = NFF;
-        a.n_tok = ntok;
-        a.topk = TOPK;
-        a.n_expert = nexp_;
-        const bool dq2 = td.type == ref::Q2_0;
-        // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
-        // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
-        const bool tq_ = tg_.type >= 144;
-        int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
-        // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
-        // 24-36 GB/s, mac-kern 513fc615)
-        const bool m4 = !m5_layout();
-        int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
-            dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
-        {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
-            static const auto parse = [](const char* name, int* o) {
-                const char* e = std::getenv(name);
-                return e && std::sscanf(e, "%d,%d,%d", &o[0], &o[1], &o[2]) == 3;
-            };
-            static int gu_o[3], dn_o[3];
-            static const bool gu_e = parse("STRATA_METAL_MOE_GU", gu_o), dn_e = parse("STRATA_METAL_MOE_DN", dn_o);
-            if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
-            if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
-        }
-        const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
-        a.gx_gu = NFF / (gs * (32 / gl) * gr);
-        a.gx_dn = N / (ds_ * (32 / dl) * dr);
-        mtl::Dispatch r;
-        r.p = P(lib_, "moe_route", {}, "moe_route");
-        r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
-        r.tg[0] = 512;
-        push(ds, r);
         {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
@@ -1817,13 +1883,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             d.grid[0] = NFF / 16;
             d.grid[1] = ntok;
             d.tg[0] = 16;
-            nb_ = true;
+            if (!rfuse) nb_ = true;
             push(ds, d);
         }
-        const std::string gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
-                                "_" + std::to_string(gr) + "_" + std::to_string(gs);
-        const std::string dnn = std::string(m16 ? "moe_down16_" : "moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
-                                std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
         // function constant 23 (QUANT_CTAB): the i-quant grids from constant memory, no threadgroup copy (same values)
@@ -1833,8 +1895,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
         g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
-        if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
-        g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
+        if (hg) {
+            if (rfuse) nb_ = true;
+            had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
+        }
+        if (rfuse && !hg) nb_ = true;   // swiglu_prep writes XH_, moe_gu writes h_ (plan_ already ready from router_route)
+        g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         if (m16) {   // x from the half plane x * 4^-(i % 4), h also as half
             g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) 2 * MAXT * N);
@@ -1849,9 +1915,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (cuts_) cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
         if (cut_l_) cut_l_->push_back(l);
         push(ds, g);
-        nb_ = true;
-        gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
-        loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+        if (!rfuse) {
+            nb_ = true;
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+        }
         if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
@@ -1864,6 +1932,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         dd.indirect = &plan_;
         dd.ind_off = P_IDN * 4;
         push(ds, dd);
+        if (rfuse) {   // XH_ ready since swiglu_prep; shared down runs concurrently with moe_down
+            nb_ = true;
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+        }
     }
     if (!sx_on_) {
         GlueArgs a{N, (uint32_t) ntok, N, TOPK};
@@ -2518,7 +2591,10 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         };
         if (c.rfind("moe_gu", 0) == 0) part = "experts gate+up";
         else if (c.rfind("moe_down", 0) == 0) part = "experts down";
-        else if (c.rfind("moe_route", 0) == 0) part = "router";
+        else if (c.rfind("moe_route", 0) == 0 || c.rfind("router_route", 0) == 0) {
+            part = "router";
+            if (c.rfind("router_route", 0) == 0) wb = tsize(0);
+        }
         else if (c.rfind("moe_combine", 0) == 0) part = "combine";
         else if (c.rfind("q4m_moe_gu", 0) == 0) part = "experts gate+up";       // the .strata experts (q4m_moe.metal)
         else if (c.rfind("q4m_moe_act", 0) == 0) part = "experts act";
@@ -2552,7 +2628,8 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     // the route dispatches (one per layer): the prefix that ends right after one holds that layer's routed ids
     std::vector<size_t> routes;
     for (size_t i = 0; i < n; ++i)
-        if (pname.count(ds[i].p) && pname[ds[i].p].rfind("moe_route", 0) == 0) routes.push_back(i);
+        if (pname.count(ds[i].p) && (pname[ds[i].p].rfind("moe_route", 0) == 0 || pname[ds[i].p].rfind("router_route", 0) == 0))
+            routes.push_back(i);
     const int reps = std::getenv("STRATA_METAL_STEPPROF_REPS") ? std::max(1, std::atoi(std::getenv("STRATA_METAL_STEPPROF_REPS"))) : 5;
     std::fprintf(stderr, "strata metal stepprof: T%d, %zu dispatches in %zu barrier groups, %zu layers routed, %d reps per prefix\n", Tn, n, m, routes.size(), reps);
     for (int i = 0; i < 40; ++i) cx_->run_graph(ds);   // clocks up

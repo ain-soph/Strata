@@ -1079,8 +1079,21 @@ bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string&
     std::map<std::string, std::string> cfg;
     uint64_t total = 0, data_off = 0;
     if (!strata::metal_engine::df2_read_index(pack_path, taps, ten, total, data_off, cfg, err)) return false;
+    auto geti = [&](const char* k, int d) { auto it = cfg.find(k); return it == cfg.end() ? d : std::atoi(it->second.c_str()); };
     taps_ = taps;
-    if (cfg.count("mask_token")) mask_token_ = std::atoi(cfg["mask_token"].c_str());
+    N_ = geti("hidden", N_);
+    L_ = geti("layers", L_);
+    NH_ = geti("heads", NH_);
+    NKV_ = geti("kv_heads", NKV_);
+    HD_ = geti("head_dim", HD_);
+    I_ = geti("inter", I_);
+    window_ = geti("window", window_);
+    group_ = geti("conv_group", group_);
+    rank_ = geti("rank", rank_);
+    mask_token_ = geti("mask_token", mask_token_);
+    if (cfg.count("rope_theta")) theta_ = (float) std::atof(cfg["rope_theta"].c_str());
+    if (cfg.count("eps")) eps_ = (float) std::atof(cfg["eps"].c_str());
+    if (cfg.count("vocab")) vocab_ = std::atoll(cfg["vocab"].c_str());
     g_df2_pack_path = pack_path;
     return true;
 }

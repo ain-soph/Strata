@@ -16,6 +16,12 @@ enum PosSlot : int {
 };
 struct PosQsa { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };   // = window.cpp QsaArgs, msl QsaArgs
 struct PosVal { PosQsa a; uint32_t grid0; bool grid; };
+// POS_SCORE's threadgroup grid is {grid0, rows, 1}: rows = T for qsa_score (a threadgroup row per window row), 1 for qsa_score_t
+// (one row scores every row of the window: window.cpp layer() takes it from two rows on, unless STRATA_METAL_QSA_SCORE_T=0).  A
+// GPU-driven round's score dispatches take the grid from gctl_, where gr_begin and chain_next write two tables for every T: table 0
+// with rows = T, table 1 with rows = 1.  score_grid_table: the table of the rows a dispatch was encoded with (-1: neither).
+inline int score_grid_table(uint32_t rows, int T) { return rows == (uint32_t) T ? 0 : rows == 1u ? 1 : -1; }
+inline uint32_t score_grid_rows(int table, int T) { return table == 1 ? 1u : (uint32_t) T; }
 inline PosVal pos_slot_value(int slot, int64_t p, int T, int64_t max_cells, float eps, int maxt) {
     PosVal v{{(uint32_t) p, 0u, (uint32_t) max_cells, (uint32_t) (slot == POS_MERGE ? maxt : T), eps}, 0u, slot == POS_SCORE};
     if (v.grid) v.grid0 = (uint32_t) (((p + T) / 4 + 1 + 7) / 8);

@@ -68,6 +68,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "mtp_rows_test")
     add_test(NAME mtp_rows COMMAND mtp_rows_test)
   endif()
+  # chain_host_test: the GPU-driven rounds' host-side rules (pos_slots.h score grids, ...); arithmetic, no device
+  if(t STREQUAL "chain_host_test")
+    add_test(NAME chain_host COMMAND chain_host_test)
+  endif()
   # moe_tile_grid_test is a host test: no device, no model, nothing to load, so it is the one the others cannot be -
   # registered with ctest, and it runs on a configured tree whether or not there is a Metal device to run on
   if(t STREQUAL "moe_tile_grid_test")

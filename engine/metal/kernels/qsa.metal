@@ -78,6 +78,10 @@ constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
 // the replaced values back for the rejected rows, last row first, so block b pools the kept keys.  Off: exactly the kernel without it.
 constant bool QSA_UNDO_C [[function_constant(35)]];
 constant bool qsa_undo = is_function_constant_defined(QSA_UNDO_C) && QSA_UNDO_C;
+// QSA_NO_IQ (function constant 36): dense regime (pos0 + n_tok <= QBUDGET) skips qsa_score / qsa_topk,
+// so qidx is never read and indexer-q norm + RoPE can be omitted (indexer keys still update tail / dead / pooled).
+constant bool QSA_NO_IQ_C [[function_constant(36)]];
+constant bool qsa_no_iq = is_function_constant_defined(QSA_NO_IQ_C) && QSA_NO_IQ_C;
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -215,6 +219,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
     } else {
+        if (qsa_no_iq) return;
         const int h = r - QH - 2 * QKV;
         const float x = tid < ID ? iqraw[(t * IH + h) * ID + tid] : 0.0f;
         const float o = norm_rope(x, 0.0f, iqn, row, part, tid, sg, lane, ID, a.eps, cs, absp, true, mt);

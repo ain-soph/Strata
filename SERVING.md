@@ -79,3 +79,10 @@ Not yet measured as a stack: the R1 session (one exclusive GPU session) compares
 stack and this stack plus the chain, with the Flash-Next `--prefill` A/B (`main` auto / `--prefill 8192` /
 `upr/prefill-auto-2048`). Host-side: both geometries and both picture-reader builds compile; ctest `moe_tile_grid`,
 `arena_budget`, `libcache_sweep`, `mtp_rows`; `settings_register.py --check`; `tools.test_settings_register`.
+
+## Optional Metal MTP paths
+
+* `STRATA_METAL_MTP_COMPACT=1` uses consecutive attention IDs as before, omits the draft indexer and its pooled-key storage, and dispatches just K/V for catch-up. Full draft steps also prepare query heads. Main-model sparse attention is unchanged.
+* `STRATA_METAL_MTP_PARALLEL=1` uses a separate activation buffer for each HC stream. Each group of independent prep or projection dispatches shares a barrier. The output slices are disjoint and the combine step still waits for every stream.
+
+Both switches default to off. Remove either setting to revert that path at the next launch. Test with `qsa_parity` and `QSA_MROPE=1 qsa_parity` for the two reduced grids, then run `chain_parity` and compare emitted tokens and draft counts for fixed inputs with the switches off and on. Include a cached continuation and seeded sampling.

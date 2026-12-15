@@ -305,6 +305,41 @@ int main(int argc, char** argv) {
         fails += !ok;
         std::printf("attention + gate: rel L2 %.2e  %s\n", eo.l2(), ok ? "PASS" : "FAIL");
     }
+    // Compare the MTP grids to full prep on identical inputs. Poison outputs
+    // between runs so a missing writer or a stray indexer dispatch is visible.
+    mtl::Pipeline kv_only = cx.pipeline(lib, "qsa_prep", mtl::Constants().b(24, mrope).b(37, true));
+    auto draft_rows = [&](bool queries, int nt) {
+        std::vector<uint8_t> data;
+        auto add = [&](mtl::Buffer& buf, size_t offset, size_t bytes) {
+            const uint8_t* src = buf.as<uint8_t>() + offset;
+            data.insert(data.end(), src, src + bytes);
+        };
+        if (queries) add(qcur, 0, nt * QH * QD * sizeof(float));
+        for (auto* b : {&kq, &vq}) add(*b, P * size_t(QKV) * QD, nt * QKV * QD);
+        for (auto* b : {&ksc, &vsc}) add(*b, P * size_t(QKV) * 8, nt * QKV * 8);
+        return data;
+    };
+    for (int nt : {1, 2, 3, 7, 8}) {
+        auto d = prep(P, nt);
+        cx.run({d});
+        const auto expected = draft_rows(true, nt);
+        const auto expected_kv = draft_rows(false, nt);
+        for (bool queries : {true, false}) {
+            d.p = queries ? &pprep : &kv_only;
+            d.grid[0] = (queries ? QH : 0) + 2 * QKV;
+            for (auto* b : {&kq, &vq, &ksc, &vsc, &qcur, &qidx, &pooled, &tail, &dead})
+                std::memset(b->ptr, 0xa5, b->bytes);
+            cx.run({d});
+            bool ok = draft_rows(queries, nt) == (queries ? expected : expected_kv);
+            for (auto* b : {&qidx, &pooled, &tail, &dead, &qcur}) {
+                if (queries && b == &qcur) continue;
+                const auto* bytes = b->as<uint8_t>();
+                ok &= std::all_of(bytes, bytes + b->bytes, [](uint8_t v) { return v == 0xa5; });
+            }
+            if (!ok) std::fprintf(stderr, "MTP prep mismatch nt=%d queries=%d\n", nt, queries);
+            fails += !ok;
+        }
+    }
     std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }

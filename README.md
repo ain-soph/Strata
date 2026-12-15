@@ -1,3 +1,8 @@
+> This Metal branch adds optional MTP draft optimizations for Qwen4. Set
+> `STRATA_METAL_MTP_COMPACT=1` to skip unused indexer work and
+> `STRATA_METAL_MTP_PARALLEL=1` to project independent hidden streams concurrently.
+> Both default to off. See [SERVING.md](SERVING.md) for checks and rollback.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

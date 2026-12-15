@@ -785,6 +785,8 @@ private:
     std::map<std::string, size_t> q8off_;
     // MTP
     bool mtp_on_ = false;
+    // Independent opt-ins. The trunk and its verification head are always unchanged.
+    bool mtp_compact_ = false, mtp_parallel_ = false;
     int lmtp_ = -1;
     gguf::File fm_;
     mtl::Buffer Wm_, mnorm_, mR_, memb_, men_, me2_, mhn_, mh2_, midx_, mbo_, minj_[2], mqids_, mlm_;
@@ -803,7 +805,7 @@ private:
         auto it = mq8t_.find(name);
         return it != mq8t_.end() ? it->second : TM(name);
     }
-    Act XEn_, XHn_;
+    Act XEn_, XHn_[HC];
     PromptBufs pb_;
     // The drafter's K/V rows of a prompt chunk run on a second queue while the next chunk's main work runs on the first (the two touch
     // different buffers: the chunk's final residual rows are double-buffered, pb_.R / pb_.R2).  The drafter's rows of chunk c+1 wait for
@@ -3406,6 +3408,10 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         if (!sx_open(it->second, 1, sxm4_, sxmd_, sxm_map_, sxm_len_, err)) return false;
         mtp_sx_ = true;
     }
+    const char* compact = std::getenv("STRATA_METAL_MTP_COMPACT");
+    const char* parallel = std::getenv("STRATA_METAL_MTP_PARALLEL");
+    mtp_compact_ = compact && std::string(compact) == "1";
+    mtp_parallel_ = parallel && std::string(parallel) == "1";
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
@@ -3433,6 +3439,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
                 const gguf::Tensor& x = kv.second;
                 uint64_t ne = 1;
                 for (uint64_t d : x.shape) ne *= d;
+                if (mtp_compact_ && x.name == "mtp.layers.0.self_attn.indexer.index_qk_proj.weight") continue;
                 if (x.type != ref::BF16 || x.shape.size() < 2 || x.shape[0] % 32 != 0) continue;
                 gguf::Tensor q = x;
                 q.type = ref::Q8_0;
@@ -3470,7 +3477,8 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16) + (metal_f16() ? (size_t) 2 * 3 * MAXT * n : 0));
         return x;
     };
-    XEn_ = act(N); XHn_ = act(N);
+    XEn_ = act(N);
+    for (int c = 0; c < (mtp_parallel_ ? HC : 1); ++c) XHn_[c] = act(N);
     if (bmtp_) {   // concurrent MTP: a draft K/V per physical compact set (the main sequence's is the one mkq_[0] .. view)
         st_mkq_ = ((size_t) MAXC * G_QKV * G_QD + 255) / 256 * 256;
         st_msc_ = (2 * (size_t) MAXC * G_QKV * 4 + 255) / 256 * 256;
@@ -3483,7 +3491,9 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     mkq_.push_back(A((size_t) MAXC * G_QKV * G_QD)); mvq_.push_back(A((size_t) MAXC * G_QKV * G_QD));
     mksc_.push_back(A(2 * (size_t) MAXC * G_QKV * 4)); mvsc_.push_back(A(2 * (size_t) MAXC * G_QKV * 4));
     }
-    mtail_.push_back(A(TAIL_B)); mdead_.push_back(A(DEAD_B)); mpooled_.push_back(A(4 * (size_t) MB * G_ID));
+    mtail_.push_back(A(TAIL_B)); mdead_.push_back(A(DEAD_B));
+    // The shared prep signature keeps a binding for pooled keys even with no indexer groups.
+    mpooled_.push_back(A(mtp_compact_ ? 256 : 4 * (size_t) MB * G_ID));
     {
         std::string vp;
         // the subset setup put beside the draft layer (--draft-vocab: <mtp>/rt/draft_vocab.bin, as CUDA reads it),
@@ -3510,6 +3520,8 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             mhead_t_.bytes = dvocab_.size() * rb;
         }
     }
+    if (mtp_compact_ || mtp_parallel_)
+        std::fprintf(stderr, "strata metal: MTP compact=%d parallel=%d\n", mtp_compact_, mtp_parallel_);
     mtp_on_ = true;
     if (g_draft_state) bind_draft(*g_draft_state);
     {
@@ -3647,9 +3659,15 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     xp(men_, 0, XEn_, N, n, N);
     gm("mtp.fc_embedding.weight", XEn_, me2_, N, n);
     rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, HC * N, n);
+    // Separate activation planes let independent HC streams share a barrier.
     for (int c = 0; c < HC; ++c) {
-        xp(mhn_, (size_t) c * N * 4, XHn_, N, n, HC * N);
-        gm("mtp.fc_hidden.weight", XHn_, mh2_, N, n, (size_t) c * MAXT * N * 4);
+        nb_ = mtp_parallel_ && c > 0;
+        xp(mhn_, (size_t) c * N * 4, XHn_[mtp_parallel_ ? c : 0], N, n, HC * N);
+        if (!mtp_parallel_) gm("mtp.fc_hidden.weight", XHn_[0], mh2_, N, n, (size_t) c * MAXT * N * 4);
+    }
+    if (mtp_parallel_) for (int c = 0; c < HC; ++c) {
+        nb_ = c > 0;
+        gm("mtp.fc_hidden.weight", XHn_[c], mh2_, N, n, (size_t) c * MAXT * N * 4);
     }
     {
         mtl::Dispatch d;
@@ -3664,8 +3682,11 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     gm(L + "self_attn.k_proj.weight", XA_, kcur_, G_KV, n);
     nb_ = true;
     gm(L + "self_attn.v_proj.weight", XA_, vcur_, G_KV, n);
-    nb_ = true;
-    gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, G_IQR + G_ID, n);
+    // Draft attention always uses consecutive ids, never sparse selection.
+    if (!mtp_compact_) {
+        nb_ = true;
+        gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, G_IQR + G_ID, n);
+    }
     if (full) {
         nb_ = true;
         gm(L + "self_attn.q_proj.weight", XA_, qfull_, G_QFULL, n);
@@ -3679,7 +3700,10 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     };
     {
         mtl::Dispatch d;
-        d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
+        auto constants = qsa_c();
+        const bool kv_only = mtp_compact_ && !full;
+        if (kv_only) constants = constants.b(37, true);
+        d.p = P(lqsa_, "qsa_prep", constants, qsa_k() + (kv_only ? "#kv_only" : ""));
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(midx_), mtl::Arg::B(midx_, G_IQR * 4),
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.q_norm.weight")), mtl::Arg::B(mnorm_, NM(L + "self_attn.k_norm.weight")),
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.q_layernorm.weight")),
@@ -3688,7 +3712,8 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                   dkv(2), dkv(3), mtl::Arg::B(mtail_[0]), mtl::Arg::B(mdead_[0]),
                   mtl::Arg::B(mpooled_[0]), gr_mq_qa_ >= 0 ? mtl::Arg::B(gctl_, (size_t) gr_mq_qa_) : mtl::Arg::V(qa),
                   mdmrope_ ? mtl::Arg::B(mropeBig_, (size_t) mdphys_ * st_mrope_) : mtl::Arg::B(mrope_)};
-        d.grid[0] = G_QPREP; d.grid[1] = n; d.tg[0] = 256;
+        d.grid[0] = mtp_compact_ ? (full ? G_QH : 0) + 2 * G_QKV : G_QPREP;
+        d.grid[1] = n; d.tg[0] = 256;
         push(ds, d);
     }
     if (!full) return;

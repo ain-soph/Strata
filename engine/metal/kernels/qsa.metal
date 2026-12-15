@@ -81,6 +81,8 @@ constant bool qsa_undo = is_function_constant_defined(QSA_UNDO_C) && QSA_UNDO_C;
 // QSA_NO_IQ (function constant 36): dense regime (pos0 + n_tok <= QBUDGET) skips qsa_score / qsa_topk,
 // so qidx is never read and indexer-q norm + RoPE can be omitted (indexer keys still update tail / dead / pooled).
 constant bool QSA_NO_IQ_C [[function_constant(36)]];
+constant bool QSA_KV_ONLY_C [[function_constant(37)]];
+constant bool qsa_kv_only = is_function_constant_defined(QSA_KV_ONLY_C) && QSA_KV_ONLY_C;
 constant bool qsa_no_iq = is_function_constant_defined(QSA_NO_IQ_C) && QSA_NO_IQ_C;
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
@@ -152,7 +154,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     threadgroup float part[8];
     threadgroup float row[256];
     threadgroup float amax[8];
-    const int r = int(tg.x);
+    const int r = int(tg.x) + (qsa_kv_only ? QH : 0);
     if (r == QSA_KEYS_ROW) {
         // the indexer keys, every window token in order (only threadgroup (32, 0) works)
         if (tg.y != 0) return;

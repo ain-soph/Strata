@@ -17939,7 +17939,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1212,
+     "line": 1214,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -42577,7 +42577,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4659,
+     "line": 4684,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -43110,13 +43110,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2414,
+     "line": 2416,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2414,
+     "line": 2416,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43182,13 +43182,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2415,
+     "line": 2417,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2415,
+     "line": 2417,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43227,7 +43227,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2413,
+     "line": 2415,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43331,7 +43331,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3292,
+     "line": 3294,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43370,13 +43370,13 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2982,
+     "line": 2984,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2982,
+     "line": 2984,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43841,7 +43841,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1085,
+     "line": 1087,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -43942,19 +43942,19 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3492,
+     "line": 3502,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4602,
+     "line": 4627,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4607,
+     "line": 4632,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -44032,7 +44032,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2230,
+     "line": 2232,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44065,7 +44065,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2167,
+     "line": 2169,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44104,7 +44104,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2427,
+     "line": 2429,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44357,7 +44357,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1325,
+     "line": 1327,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44390,13 +44390,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1313,
+     "line": 1315,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1313,
+     "line": 1315,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44431,13 +44431,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1403,
+     "line": 1405,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1403,
+     "line": 1405,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44470,13 +44470,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1404,
+     "line": 1406,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1404,
+     "line": 1406,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44509,7 +44509,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1406,
+     "line": 1408,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44575,13 +44575,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 977,
+     "line": 979,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 977,
+     "line": 979,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44715,7 +44715,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2412,
+     "line": 2414,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44750,13 +44750,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2380,
+     "line": 2382,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2380,
+     "line": 2382,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44791,13 +44791,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2237,
+     "line": 2239,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2237,
+     "line": 2239,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44832,13 +44832,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3362,
+     "line": 3364,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3362,
+     "line": 3364,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -44912,7 +44912,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2416,
+     "line": 2418,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45058,7 +45058,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2480,
+     "line": 2482,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45202,7 +45202,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3518,
+     "line": 3530,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45230,6 +45230,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MTP_COMPACT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3411,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:2"
+   ],
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 to skip unused draft indexer work and prepare only K/V during catch-up.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MTP_GGUF",
    "backends": [
     "cuda-hip",
@@ -45245,7 +45275,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4738,
+     "line": 4763,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -45284,13 +45314,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 811,
+     "line": 813,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 811,
+     "line": 813,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45316,6 +45346,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MTP_PARALLEL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3412,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:3"
+   ],
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 to run independent MTP hidden-stream projections concurrently.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MTP_Q8",
    "backends": [
     "metal"
@@ -45323,7 +45383,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 3428,
+     "line": 3434,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45391,13 +45451,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2245,
+     "line": 2247,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2245,
+     "line": 2247,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45463,7 +45523,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2752,
+     "line": 2754,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45537,7 +45597,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2378,
+     "line": 2380,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45576,7 +45636,7 @@
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1266,
+     "line": 1268,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -45687,19 +45747,19 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2721,
+     "line": 2723,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2741,
+     "line": 2743,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4618,
+     "line": 4643,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -45740,13 +45800,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4771,
+     "line": 4796,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4771,
+     "line": 4796,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45782,7 +45842,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4044,
+     "line": 4069,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -45824,7 +45884,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4072,
+     "line": 4097,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45859,19 +45919,19 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2444,
+     "line": 2446,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4032,
+     "line": 4057,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4778,
+     "line": 4803,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45907,13 +45967,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4036,
+     "line": 4061,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4779,
+     "line": 4804,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -45979,13 +46039,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4775,
+     "line": 4800,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4775,
+     "line": 4800,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46018,7 +46078,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4075,
+     "line": 4100,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46051,13 +46111,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1547,
+     "line": 1549,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1547,
+     "line": 1549,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46090,13 +46150,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1600,
+     "line": 1602,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1600,
+     "line": 1602,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46236,13 +46296,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1673,
+     "line": 1675,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1673,
+     "line": 1675,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46275,7 +46335,7 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4584,
+     "line": 4609,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46536,13 +46596,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2240,
+     "line": 2242,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2240,
+     "line": 2242,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46575,13 +46635,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2242,
+     "line": 2244,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2242,
+     "line": 2244,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46614,13 +46674,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2670,
+     "line": 2672,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2670,
+     "line": 2672,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46653,13 +46713,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2633,
+     "line": 2635,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2633,
+     "line": 2635,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46807,13 +46867,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 874,
+     "line": 876,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 874,
+     "line": 876,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46846,13 +46906,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 875,
+     "line": 877,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 875,
+     "line": 877,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -46885,13 +46945,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 2783,
+     "line": 2785,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 4471,
+     "line": 4496,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -47034,13 +47094,13 @@
    "reads": [
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1016,
+     "line": 1018,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/engine/window.cpp",
-     "line": 1016,
+     "line": 1018,
      "backend": "metal",
      "fn": "getenv"
     }

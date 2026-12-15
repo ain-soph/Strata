@@ -232,6 +232,9 @@ void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.
 void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
 #endif
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
+bool window_compact_batch();
+void window_select_main_slot(int slot);
+void window_exchange_slots(int a, int b);
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
@@ -19257,6 +19260,18 @@ int main(int argc, char** argv) {
                         (long long) sample->elapsed_ms);
             std::fflush(stdout);
         };
+#if defined(STRATA_GPU_METAL)
+        const bool compact_batch = !bs.empty() && strata::metal_engine::window_compact_batch();
+        int main_backing_slot = 0;
+        auto clear_main_prefix = [&] {
+            live_ok = false;
+            live.clear();
+            live_imgs.clear();
+            checks.clear();
+            tail_ckpt_len = -1;
+            conversations.take_reuse();
+        };
+#endif
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         // BCO <slot> <ids> (research, PAR-H; STRATA_COALESCE_PREFILL on the server): prompts of waiting requests, read in
@@ -22880,6 +22895,30 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+#if defined(STRATA_GPU_METAL)
+            if (compact_batch) {
+                int target = admit_slot;
+                if (target < 0 && !bs[(size_t) main_backing_slot].active)
+                    target = main_backing_slot;
+                if (target < 0)
+                    for (int b = 0; b < (int) bs.size(); ++b)
+                        if (!bs[(size_t) b].active) { target = b; break; }
+                if (target < 0) {
+                    std::printf("ERR compact batch: no idle slot for the request\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (target != main_backing_slot) {
+                    if (!park_current(0)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    clear_main_prefix();
+                }
+                strata::metal_engine::window_select_main_slot(target);
+                main_backing_slot = target;
+            }
+#endif
             nf_hit = false;
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
@@ -23616,6 +23655,32 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if defined(STRATA_GPU_METAL)
+            if (compact_batch) {
+                // A cached prefix can be in the other idle slot. Exchange the backing stores so this
+                // admission can use its own prefix in place and still leave the other conversation cached.
+                if (!batch_mtp && slot_source >= 0 && slot_source != main_backing_slot &&
+                    !bs[(size_t) slot_source].active && !bs[(size_t) slot_source].partial &&
+                    !bs[(size_t) main_backing_slot].partial) {
+                    const int source = slot_source;
+                    const auto check_index = slot_ck ? slot_ck - bs[(size_t) source].checks.data() : -1;
+                    std::swap(bs[(size_t) source], bs[(size_t) main_backing_slot]);
+                    std::swap(bslot_ss[0][(size_t) source], bslot_ss[0][(size_t) main_backing_slot]);
+                    strata::metal_engine::window_exchange_slots(source, main_backing_slot);
+                    strata::metal_engine::window_select_main_slot(main_backing_slot);
+                    slot_source = main_backing_slot;
+                    if (slot_ck)
+                        slot_ck = &bs[(size_t) slot_source].checks[(size_t) check_index];
+                    std::fprintf(stderr, "strata batch: compact cache moved slot %d to %d without copying\n",
+                                 source, slot_source);
+                }
+                // The chosen backing is idle. Preserve its old prefix before any restore or model write.
+                // Keep the metadata through copy_from_slot, which may use that same prefix.
+                if (slot_source != main_backing_slot || slot_ck != nullptr)
+                    park_slot(main_backing_slot);
+                bs[(size_t) main_backing_slot].cached = false;
+            }
+#endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
@@ -28214,6 +28279,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (clone_admission) publish_done();
+#if defined(STRATA_GPU_METAL)
+                if (compact_batch && cont) clear_main_prefix();
+#endif
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
@@ -28223,6 +28291,10 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 admit_slot = -1;
             }
+#if defined(STRATA_GPU_METAL)
+            if (compact_batch && yielded_at >= 0 && yielded_slot == main_backing_slot)
+                clear_main_prefix();
+#endif
             if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
             // "12288 of 98179" when cancelled mid-read (#471), the rate from what was read
             char read_txt[64];
